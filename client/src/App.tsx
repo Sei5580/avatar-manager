@@ -768,9 +768,14 @@ function genKindLabel(kind: GenRequest["kind"]): string {
 function RequestDeleteButton({
   ariaSubject,
   deleteFn,
+  onDeleted,
 }: {
   ariaSubject: string;
   deleteFn: () => Promise<{ ok: boolean }>;
+  // Called after a successful delete so the owner can drop any local
+  // state tied to the removed request (e.g. the just-created canned
+  // phrase shown at the top of the screen).
+  onDeleted?: () => void;
 }) {
   const queryClient = useQueryClient();
   const [confirming, setConfirming] = useState(false);
@@ -780,6 +785,7 @@ function RequestDeleteButton({
     onSuccess: () => {
       setConfirming(false);
       setError("");
+      onDeleted?.();
       void queryClient.invalidateQueries({ queryKey: ["profiles"] });
       void queryClient.invalidateQueries({ queryKey: ["gen-open"] });
       void queryClient.invalidateQueries({ queryKey: ["gen-requests"] });
@@ -1212,7 +1218,13 @@ function PhraseBox({
   );
 }
 
-function SwitchStatusPanel({ requests }: { requests: SwitchRequest[] }) {
+function SwitchStatusPanel({
+  requests,
+  onRequestDeleted,
+}: {
+  requests: SwitchRequest[];
+  onRequestDeleted?: (r: SwitchRequest) => void;
+}) {
   if (requests.length === 0) return null;
   return (
     <section aria-label="切替リクエストの状態" className="mt-4">
@@ -1237,6 +1249,7 @@ function SwitchStatusPanel({ requests }: { requests: SwitchRequest[] }) {
                     deleteFn={async () =>
                       await api.deleteSwitchRequest({ request_id: r.id })
                     }
+                    onDeleted={() => onRequestDeleted?.(r)}
                   />
                 </span>
               )}
@@ -2818,9 +2831,30 @@ function GridView({
   );
 }
 
+// Kana-insensitive matching for the name search: hiragana is folded to
+// katakana on both sides, so 「らいす」 finds ライスシャワー and
+// 「ライス」 finds a hiragana name alike.
+function foldKana(s: string): string {
+  return s.replace(/[ぁ-ゖ]/g, (ch) =>
+    String.fromCharCode(ch.charCodeAt(0) + 0x60),
+  );
+}
+
+function nameMatchesSearch(name: string, query: string): boolean {
+  return foldKana(name).includes(foldKana(query));
+}
+
+// The list screen's display mode and sort order persist server-side
+// (ui_settings via getUiSettings/setUiSetting) so a reload restores the
+// last-used view. localStorage cannot be used for this: the artifact
+// runs in a sandboxed iframe where storage access is denied, so the
+// previous localStorage-based persistence silently never saved.
+type ListMode = "list" | "focus" | "grid";
+type ListSort = "last_used" | "name" | "created";
+
 function ListView({ navigate }: { navigate: (v: View) => void }) {
   const queryClient = useQueryClient();
-  const [sort, setSort] = useState<"last_used" | "name" | "created">("last_used");
+  const [sort, setSortState] = useState<ListSort>("last_used");
   const [search, setSearch] = useState("");
   const [phrase, setPhrase] = useState<string | null>(null);
   const [importError, setImportError] = useState("");
@@ -2829,7 +2863,40 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
   // profile large with prev/next arrows. CR-26 adds grid mode (5-column
   // tiles, thumbnail + name only). All modes share the same search/sort
   // state, and focusId survives mode switches.
-  const [mode, setMode] = useState<"list" | "focus" | "grid">("list");
+  const [mode, setModeState] = useState<ListMode>("list");
+
+  // Restore the persisted display mode / sort order once, when the
+  // server-side settings arrive. A ref guards the restore so a refetch
+  // can never override a choice the user made in this session.
+  const uiSettings = useQuery({
+    queryKey: ["ui-settings"],
+    queryFn: () => api.getUiSettings({}),
+    staleTime: Infinity,
+  });
+  const prefsRestoredRef = useRef(false);
+  useEffect(() => {
+    if (prefsRestoredRef.current || !uiSettings.data) return;
+    prefsRestoredRef.current = true;
+    if (uiSettings.data.list_mode) setModeState(uiSettings.data.list_mode);
+    if (uiSettings.data.list_sort) setSortState(uiSettings.data.list_sort);
+  }, [uiSettings.data]);
+
+  const savePrefMut = useMutation({
+    mutationFn: async (args: {
+      key: "list_mode" | "list_sort";
+      value: string;
+    }) => await api.setUiSetting(args),
+  });
+  const setSort = (v: ListSort) => {
+    prefsRestoredRef.current = true;
+    setSortState(v);
+    savePrefMut.mutate({ key: "list_sort", value: v });
+  };
+  const setMode = (v: ListMode) => {
+    prefsRestoredRef.current = true;
+    setModeState(v);
+    savePrefMut.mutate({ key: "list_mode", value: v });
+  };
   const [focusId, setFocusId] = useState<string | null>(null);
   // CR-11: travel direction of the last focus move, driving the
   // slide+fade animation direction in the focus carousel.
@@ -2878,13 +2945,13 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
     const all = list.data?.profiles ?? [];
     const q = search.trim();
     if (!q) return all;
-    return all.filter((p) => p.name.includes(q));
+    return all.filter((p) => nameMatchesSearch(p.name, q));
   }, [list.data, search]);
 
   const active = (list.data?.profiles ?? []).find((p) => p.is_active);
   const rest = profiles.filter((p) => p.id !== active?.id);
   const shownActive =
-    active && (!search.trim() || active.name.includes(search.trim()))
+    active && (!search.trim() || nameMatchesSearch(active.name, search.trim()))
       ? active
       : undefined;
   const defaultProfile = (list.data?.profiles ?? []).find((p) => p.is_default);
@@ -2950,8 +3017,28 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
     },
   });
 
+  // When a switch request is created from any card / tile / focus view
+  // (or the reset-to-default button), the canned-phrase box with its
+  // copy button appears at the top of this screen, while the button
+  // just pressed may sit far down the list. Scroll the page back to
+  // the top so the phrase is visible right away. Both calls are made:
+  // window.scrollTo covers plain document scrolling, and
+  // scrollIntoView on this screen's root reaches the scroller even
+  // when the host page is the one that scrolls.
+  const topRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!phrase) return;
+    const reduce =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const behavior = reduce ? "auto" : "smooth";
+    window.scrollTo({ top: 0, behavior });
+    topRef.current?.scrollIntoView({ behavior, block: "start" });
+  }, [phrase]);
+
   return (
-    <div>
+    <div ref={topRef}>
       <div className="flex flex-wrap items-center gap-2">
         <div className="min-w-40 flex-1">
           <label htmlFor="search" className="sr-only">
@@ -3174,7 +3261,14 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
       )}
 
       {list.data && (
-        <SwitchStatusPanel requests={list.data.switch_requests} />
+        <SwitchStatusPanel
+          requests={list.data.switch_requests}
+          onRequestDeleted={(r) => {
+            // The top phrase box belongs to the request just created;
+            // when that request is deleted, its phrase goes with it.
+            if (phrase !== null && phrase === r.phrase) setPhrase(null);
+          }}
+        />
       )}
 
       {openApplies.length > 0 && (
@@ -4274,6 +4368,14 @@ function DetailView({
                   deleteFn={async () =>
                     await api.deleteSwitchRequest({ request_id: r.id })
                   }
+                  onDeleted={() => {
+                    if (
+                      phrase &&
+                      phrase.kind === "switch" &&
+                      phrase.text === r.phrase
+                    )
+                      setPhrase(null);
+                  }}
                 />
               </div>
             </div>
@@ -4289,6 +4391,14 @@ function DetailView({
                       deleteFn={async () =>
                         await api.deleteGenerationRequest({ request_id: r.id })
                       }
+                      onDeleted={() => {
+                        if (
+                          phrase &&
+                          phrase.kind === "apply" &&
+                          phrase.text === r.phrase
+                        )
+                          setPhrase(null);
+                      }}
                     />
                   </div>
                 </div>
@@ -5084,6 +5194,16 @@ function DetailView({
                       deleteFn={async () =>
                         await api.deleteGenerationRequest({ request_id: r.id })
                       }
+                      onDeleted={() => {
+                        if (
+                          r.kind === "profile_apply" &&
+                          phrase &&
+                          phrase.kind === "apply" &&
+                          r.phrase &&
+                          phrase.text === r.phrase
+                        )
+                          setPhrase(null);
+                      }}
                     />
                   </span>
                 )}

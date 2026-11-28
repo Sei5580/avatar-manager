@@ -15,6 +15,13 @@
       "when": 1795232314181,
       "tag": "0002_avatar_profiles_and_requests",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1795893419915,
+      "tag": "0003_add_ui_settings",
+      "breakpoints": true
     }
   ]
 }

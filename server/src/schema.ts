@@ -41,6 +41,16 @@ export const switchRequests = sqliteTable("switch_requests", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 });
 
+// Small key/value store for UI preferences that must survive a reload
+// (e.g. the profile list's display mode and sort order). The artifact
+// runs in a sandboxed iframe where localStorage is denied, so these
+// preferences live server-side instead.
+export const uiSettings = sqliteTable("ui_settings", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});
+
 // Generation requests for the chat-side agent: image generation, reference
 // link summaries, trial conversations, profile_apply (CR-03: apply an
 // edit to the currently active avatar right away), flavor_examples
