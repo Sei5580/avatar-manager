@@ -6798,6 +6798,59 @@ export const Actions = {
     },
   }),
 
+  getUiSettings: defineAction({
+    description:
+      "Read persisted UI preferences (list display mode, list sort order). Stored server-side because the sandboxed iframe denies localStorage, so these survive reloads.",
+    request: z.object({}),
+    response: z.object({
+      list_mode: z.enum(["list", "focus", "grid"]).nullable(),
+      list_sort: z.enum(["last_used", "name", "created"]).nullable(),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.uiSettings);
+      const byKey = new Map(rows.map((r) => [r.key, r.value]));
+      const mode = byKey.get("list_mode");
+      const sort = byKey.get("list_sort");
+      const list_mode: "list" | "focus" | "grid" | null =
+        mode === "focus" || mode === "grid" || mode === "list" ? mode : null;
+      const list_sort: "last_used" | "name" | "created" | null =
+        sort === "name" || sort === "created" || sort === "last_used"
+          ? sort
+          : null;
+      return { list_mode, list_sort };
+    },
+  }),
+
+  setUiSetting: defineAction({
+    description:
+      "Persist one UI preference (list display mode or list sort order) server-side so it is restored after a reload.",
+    request: z.object({
+      key: z.enum(["list_mode", "list_sort"]),
+      value: z.string().min(1).max(32),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const allowed: Record<string, readonly string[]> = {
+        list_mode: ["list", "focus", "grid"],
+        list_sort: ["last_used", "name", "created"],
+      };
+      if (!allowed[args.key]?.includes(args.value)) {
+        throw new Error(`invalid value for ${args.key}: ${args.value}`);
+      }
+      const db = ctx.db<typeof schema>();
+      const now = new Date();
+      await db
+        .insert(schema.uiSettings)
+        .values({ key: args.key, value: args.value, updatedAt: now })
+        .onConflictDoUpdate({
+          target: schema.uiSettings.key,
+          set: { value: args.value, updatedAt: now },
+        });
+      return { ok: true };
+    },
+  }),
+
   seedInitialProfiles: defineAction({
     description:
       "One-time seed hook. In this export build it seeds nothing (the original seed data was personal and is not published).",
