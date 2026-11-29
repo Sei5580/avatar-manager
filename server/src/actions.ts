@@ -2821,6 +2821,25 @@ function mergePreservingManagedFields(
   return out;
 }
 
+const profileImageOutSchema = imageEntrySchema.extend({
+  url: z.string().nullable().default(null),
+  // CR-25: URL of the server-generated thumbnail (WebP, max 768px)
+  // for this image when it is the profile's primary image; null for
+  // non-primary images and whenever thumbnail generation failed
+  // (displays then fall back to `url`, the full-size original).
+  thumb_url: z.string().nullable().default(null),
+});
+
+// CR-30/CR-31 (rebuilt): the image entry form used ONLY by
+// exportAllProfiles — the primary uploaded image's entry additionally
+// carries thumb_base64 (the handover variant's base64; the field is
+// omitted entirely when no variant fits the caps or the primary is
+// not an upload). getProfile / listProfiles / exportProfile keep the
+// plain form above and never carry thumb_base64.
+const exportAllImageOutSchema = profileImageOutSchema.extend({
+  thumb_base64: z.string().optional(),
+});
+
 const profileOutSchema = z.object({
   format: z.literal("avatar-profile"),
   format_version: z.literal("1.0"),
@@ -2831,16 +2850,7 @@ const profileOutSchema = z.object({
   preparation: preparationSchema,
   preparation_errors: preparationErrorsSchema,
   background: profileDataSchema.shape.background,
-  images: z.array(
-    imageEntrySchema.extend({
-      url: z.string().nullable().default(null),
-      // CR-25: URL of the server-generated thumbnail (WebP, max 768px)
-      // for this image when it is the profile's primary image; null for
-      // non-primary images and whenever thumbnail generation failed
-      // (displays then fall back to `url`, the full-size original).
-      thumb_url: z.string().nullable().default(null),
-    }),
-  ),
+  images: z.array(profileImageOutSchema),
   image_base: profileDataSchema.shape.image_base,
   call_user_as: z.string().nullable(),
   speech: profileDataSchema.shape.speech,
@@ -2881,6 +2891,13 @@ const profileOutSchema = z.object({
   updated_at: z.string(),
   last_used_at: z.string().nullable(),
   deleted_at: z.string().nullable(),
+});
+
+// exportAllProfiles' profile body: identical to profileOutSchema
+// except the images carry the optional handover thumb_base64
+// (CR-30/CR-31, rebuilt — see exportAllImageOutSchema).
+const exportAllProfileOutSchema = profileOutSchema.extend({
+  images: z.array(exportAllImageOutSchema),
 });
 
 type ProfileRow = typeof schema.profiles.$inferSelect;
@@ -2951,9 +2968,11 @@ function parseData(raw: string): ProfileData {
 
 const THUMB_MAX_SIZE = 768;
 
-function thumbKeyFor(sourceId: string): string {
-  // Two independent 32-bit hashes (FNV-1a + djb2) over the source id —
-  // a deterministic cache key for one source image's thumbnail blob.
+// Two independent 32-bit hashes (FNV-1a + djb2) over the source id —
+// a deterministic, content-addressed cache key component shared by
+// the display thumbnails (thumbs/) and the handover variants
+// (handover/) below.
+function contentHash16(sourceId: string): string {
   let fnv = 0x811c9dc5;
   let djb = 5381;
   for (let i = 0; i < sourceId.length; i++) {
@@ -2962,8 +2981,66 @@ function thumbKeyFor(sourceId: string): string {
     djb = (Math.imul(djb, 33) + c) | 0;
   }
   const h = (n: number) => (n >>> 0).toString(16).padStart(8, "0");
-  return `thumbs/${h(fnv)}${h(djb)}.webp`;
+  return `${h(fnv)}${h(djb)}`;
 }
+
+function thumbKeyFor(sourceId: string): string {
+  return `thumbs/${contentHash16(sourceId)}.webp`;
+}
+
+// CR-30/CR-31 (rebuilt on v1.9): handover variant for the chara-chat
+// image handover. exportAllProfiles — and ONLY exportAllProfiles —
+// attaches `thumb_base64` to a profile's primary image entry when
+// that entry is an uploaded image (is_primary + source "upload").
+// The value is the base64 of a DEDICATED variant image (never the
+// display thumbnail, never the original): WebP, longest side
+// <= HANDOVER_MAX_SIZE px, decoded size <= HANDOVER_MAX_BYTES, base64
+// length <= HANDOVER_MAX_BASE64_CHARS — all three caps are hard
+// requirements of the receiving side, so a variant that cannot be
+// made to fit is simply not attached (the field is omitted).
+// Variants are generated host-side by the privileged
+// makeHandoverVariant handler (the action worker cannot read blob
+// bytes) and stored content-addressed under handover/<hash>.webp,
+// keyed by the source blob key exactly like thumbs/. They are
+// pre-generated alongside the display thumbnail (see
+// pregeneratePrimaryThumb) and generated on demand inside
+// exportAllProfiles as a safety net.
+const HANDOVER_MAX_SIZE = 512;
+const HANDOVER_MAX_BYTES = 15_000;
+const HANDOVER_MAX_BASE64_CHARS = 20_000;
+
+function handoverKeyFor(sourceId: string): string {
+  return `handover/${contentHash16(sourceId)}.webp`;
+}
+
+// Failure marker for a source that can never yield a handover
+// variant: when makeHandoverVariant fails for a DETERMINISTIC reason
+// (see the set below), ensureHandoverBase64 stores the reason string
+// under this key, and later calls check for the marker first and skip
+// the privileged call entirely instead of re-trying the same encode.
+function handoverNoneKeyFor(sourceId: string): string {
+  return `handover/${contentHash16(sourceId)}.none`;
+}
+
+// The makeHandoverVariant reasons that are deterministic for a given
+// source blob — retrying can never succeed:
+//   "no encoding fits within the handover limits"
+//     — no size/quality combination fits the caps.
+//   "gif has no handover variant"
+//     — the format is never converted (same rule as thumbnails).
+//   "source too large"
+//     — the source exceeds the host-side read cap.
+//   "source image cannot be decoded"
+//     — the bytes do not decode as a supported image.
+// I/O-flavoured reasons ("blob object not found") and unexpected host
+// errors are deliberately NOT in this set: those may heal, so they
+// are never remembered.
+const HANDOVER_DETERMINISTIC_FAILURES: ReadonlySet<string> = new Set([
+  "no encoding fits within the handover limits",
+  "gif has no handover variant",
+  "source too large",
+  "source image cannot be decoded",
+]);
 
 type ImageEntry = z.infer<typeof imageEntrySchema>;
 
@@ -2989,7 +3066,9 @@ function appendImage(
 // The profile's effective primary image entry: the entry flagged
 // is_primary, else the entry the image_base ref points at (matched by
 // blob_key or file). Undefined when neither exists.
-function findPrimaryImageEntry(data: ProfileData): ImageEntry | undefined {
+function findPrimaryImageEntry(
+  data: Pick<ProfileData, "images" | "image_base">,
+): ImageEntry | undefined {
   const ref = data.image_base.image_ref;
   return (
     data.images.find((i) => i.is_primary) ??
@@ -3115,6 +3194,88 @@ async function ensureThumbUrl(
   }
 }
 
+// The handover variant of one image entry, as handed over by
+// ensureHandoverBase64: the base64 payload plus the totals the host
+// computed over the decoded variant bytes (so callers never decode
+// or re-hash the whole payload themselves).
+type HandoverVariant = {
+  base64: string;
+  total_sha256: string;
+  byte_length: number;
+};
+
+// CR-30/CR-31 (rebuilt): returns the handover variant for one image
+// entry, generating and storing the variant first when it does not
+// exist yet. Only uploaded images (source "upload" with a stored
+// blob) have a variant; anything else returns null. The caps are
+// re-verified HERE on the exact value about to be handed over — the
+// host-reported decoded byte count against the base64 character
+// count and both against the caps — and a value that fails is
+// dropped (null), never attached; the payload is NOT decoded back
+// just to verify it. A deterministic failure (see
+// HANDOVER_DETERMINISTIC_FAILURES) is remembered as a marker blob
+// under handover/<hash>.none and short-circuits later calls before
+// the privileged call. Best-effort like ensureThumbUrl: ANY failure
+// returns null and the export simply omits thumb_base64 for that
+// profile.
+async function ensureHandoverBase64(
+  ctx: Ctx,
+  img: Pick<ImageEntry, "blob_key" | "file" | "source">,
+): Promise<HandoverVariant | null> {
+  if (img.source !== "upload" || !img.blob_key) return null;
+  const blobKey = img.blob_key;
+  const key = handoverKeyFor(blobKey);
+  const noneKey = handoverNoneKeyFor(blobKey);
+  try {
+    // Failure marker: a previous attempt already proved no variant
+    // can be made from this source — skip the privileged call.
+    if (await ctx.blobs.head(noneKey)) return null;
+    const res = await ctx.executePrivileged(privileged.makeHandoverVariant, {
+      space_dir: ctx.spaceDir,
+      blob_key: blobKey,
+      variant_key: key,
+      max_size: HANDOVER_MAX_SIZE,
+      max_bytes: HANDOVER_MAX_BYTES,
+      max_base64_chars: HANDOVER_MAX_BASE64_CHARS,
+    });
+    if (!res.ok || !res.data_base64) {
+      if (
+        !res.ok &&
+        res.reason !== null &&
+        HANDOVER_DETERMINISTIC_FAILURES.has(res.reason)
+      ) {
+        await ctx.blobs.put(noneKey, Buffer.from(res.reason, "utf8"), {
+          contentType: "text/plain",
+        });
+      }
+      return null;
+    }
+    const byteLength = res.byte_length;
+    const totalSha256 = res.total_sha256;
+    if (
+      byteLength === null ||
+      byteLength === 0 ||
+      byteLength > HANDOVER_MAX_BYTES ||
+      res.data_base64.length > HANDOVER_MAX_BASE64_CHARS ||
+      res.data_base64.length !== Math.ceil(byteLength / 3) * 4 ||
+      !totalSha256
+    ) {
+      return null;
+    }
+    if (!res.already_stored) {
+      const bytes = Buffer.from(res.data_base64, "base64");
+      await ctx.blobs.put(key, bytes, { contentType: "image/webp" });
+    }
+    return {
+      base64: res.data_base64,
+      total_sha256: totalSha256,
+      byte_length: byteLength,
+    };
+  } catch {
+    return null;
+  }
+}
+
 // F-9 (TC-28b): resolve the serving URL for one stored image entry.
 // The normal path is the entry's own blob (ctx.blobs.getUrl, the same
 // method every other path uses). When the blob itself is gone — the
@@ -3146,6 +3307,8 @@ async function resolveEntryUrl(
 // specified by URL — so opening the list never has to wait for (or
 // pay) generation. Best-effort: ensureThumbUrl never throws, and a
 // failure simply leaves the list-time lazy fallback to do it later.
+// CR-30/CR-31 (rebuilt): an uploaded primary's handover variant is
+// pre-generated here too (see ensureHandoverBase64).
 // The stored profile JSON is never touched: the original image URL /
 // blob key stays exactly as it was, and the thumbnail lives alongside
 // as a separate blob (see the export note in exportProfile).
@@ -3157,6 +3320,29 @@ async function pregeneratePrimaryThumb(
   const primary = findPrimaryImageEntry(data);
   if (primary) {
     await ensureThumbUrl(ctx, primary);
+    // CR-30/CR-31 (rebuilt): pre-generate the chara-chat handover
+    // variant alongside the display thumbnail, so exportAllProfiles
+    // normally finds it ready (its on-demand generation stays as the
+    // safety net). Uploaded primaries only — URL primaries never get
+    // a variant. Best-effort: ensureHandoverBase64 never throws.
+    // Shortcut: this path discards the return value, so when the
+    // variant blob already exists there is nothing to do — skip
+    // ensureHandoverBase64 (and its privileged call) entirely. (The
+    // export / chunk paths cannot use this shortcut: they need the
+    // base64 string itself.)
+    if (primary.source === "upload" && primary.blob_key) {
+      let variantStored = false;
+      try {
+        variantStored = !!(await ctx.blobs.head(
+          handoverKeyFor(primary.blob_key),
+        ));
+      } catch {
+        variantStored = false;
+      }
+      if (!variantStored) {
+        await ensureHandoverBase64(ctx, primary);
+      }
+    }
     return;
   }
   if (ref && /^https?:\/\//.test(ref)) {
@@ -3969,14 +4155,15 @@ function charaSyncProcedure(
 ): string {
   const handshake =
     target.method === "handshake"
-      ? `(0) 連携先アプリ（スペース slug: ${target.slug}）の ${CHARA_RECEIVER_HANDSHAKE_ACTION} を呼び、応答の protocol が "${CHARA_RECEIVER_PROTOCOL}" で protocol_version が ${CHARA_RECEIVER_PROTOCOL_VERSION} であることを確認する。違う場合は反映を中止し、手順(3)で status: failed としてその旨を理由に書き戻すこと。push 先は応答の push_action が示すアクション名を使う。`
+      ? `(0) 連携先アプリ（スペース slug: ${target.slug}）の ${CHARA_RECEIVER_HANDSHAKE_ACTION} を呼び、応答の protocol が "${CHARA_RECEIVER_PROTOCOL}" で protocol_version が ${CHARA_RECEIVER_PROTOCOL_VERSION} であることを確認する。違う場合は反映を中止し、手順(4)で status: failed としてその旨を理由に書き戻すこと。push 先は応答の push_action が示すアクション名を使う。`
       : `(0) 連携先は自己紹介アクションを持たない旧方式のため、push 先は importCharactersBulk を使う。`;
   return [
     handshake,
-    `(1) ${sourceSlug} の exportAllProfiles を ids: ["${profileId}"] で呼び、保存されたプロファイル1件分のエントリ（{id, name, updated_at, profile}）を取得する（空なら手順(3)で failed として理由を報告する）。`,
-    `(2) 連携先アプリ（スペース slug: ${target.slug}）の push 先アクションに、手順(1)のエントリ1件だけを profiles 配列に入れて渡す（batch_id: "sync-${requestId}"）。応答には追加・更新・スキップ・失敗の件数が入る。差分判定は連携先のサーバ側が行い、この経路で反映すると連携先の差分取り込み記録（source_updated_at）も更新されるので、後から一括取り込みを実行してもこのプロファイルは「変更なし」としてスキップされる。`,
-    `(3) ${sourceSlug} の completeGenerationRequest を request_id: "${requestId}" で呼び、結果を書き戻す。対象プロファイルが追加・更新・スキップのいずれかなら status: "completed" で push 応答のJSONを result に入れ、対象プロファイルが失敗（failed）なら status: "failed" で項目ごとの理由を reason に入れる。`,
-    `画像の取得・保存は連携先のサーバが行います。画像をダウンロードしたり base64 化したりしないでください。`,
+    `(1) ${sourceSlug} の exportAllProfiles を ids: ["${profileId}"]、include_thumb_base64: false で呼び、保存されたプロファイル1件分のエントリ（{id, name, updated_at, profile}）を取得する（空なら手順(4)で failed として理由を報告する）。画像の受け渡しにエントリ内の thumb_base64 は使わない。画像は手順(3)の分割転送で別途送ること。`,
+    `(2) 連携先アプリ（スペース slug: ${target.slug}）の push 先アクション（importCharactersBulk）に、手順(1)のエントリ1件だけを profiles 配列に入れて渡す（batch_id: "sync-${requestId}"）。応答の件ごとの結果を確認し、対象プロファイルの character_id と image_status / image_reason を控えること。差分判定は連携先のサーバ側が行い、この経路で反映すると連携先の差分取り込み記録（source_updated_at）も更新されるので、後から一括取り込みを実行してもこのプロファイルは「変更なし」としてスキップされる。`,
+    `(3) 画像の分割転送は、代表画像がアップロード画像の場合のみ行う。まず ${sourceSlug} の getProfileImageChunk を profile_id: "${profileId}"、index: 0 で呼び、chunk_count / total_chars / total_sha256 / mime を得る。ok: false で reason が "no_handover_image" の場合は分割転送の対象外（URL画像など）で、画像は受け手がURLから取得するので、この手順は省略する。転送する場合は、受け手の beginImageUpload を character_id（手順(2)の応答のもの）、total_chars、total_sha256、chunk_count、mime で呼ぶ。応答が already_current なら画像は完了扱いにする。そうでなければ、チャンクを index の小さい順に受け手の appendImageChunk（upload_id、index、data、chunk_sha256）へ渡していく。このとき、最初に index: 0 で得た応答に含まれる data はチャンク0としてそのまま使い、index 0 を取り直さないこと。残りのチャンクの取得は index 1 から始め、${sourceSlug} の getProfileImageChunk で1チャンクずつ取得して渡す。1回に運ぶのは1チャンクだけにすること。appendImageChunk が mismatch を返したら、そのチャンクだけ再取得して再送する（再送は最大3回まで）。全チャンクを送り終えたら、受け手の commitImageUpload（upload_id）を呼び、応答の image_status で成否を判定する。`,
+    `(4) ${sourceSlug} の completeGenerationRequest を request_id: "${requestId}" で呼び、結果を書き戻す。完了（status: "completed"）とするのは、手順(2)の設定の反映が済み、かつ画像の image_status が updated または already_current のときだけとし、push 応答のJSONを result に入れる。image_status が failed_kept_existing の場合や、手順(3)のチャンク転送が再送上限を超えて失敗した場合は、完了とは扱わず、理由を明記して status: "failed" で書き戻すこと。`,
+    `(5) 起動時に、${sourceSlug} の listGenerationRequests を only_open: true で確認し、他にも処理待ち（pending）の chara_chat_sync リクエストがあれば、それらも同じ手順（(0)〜(4)）で処理すること。`,
   ].join(" ");
 }
 
@@ -4273,7 +4460,7 @@ export const Actions = {
       chara_chat_sync_request_id: z.string().nullable(),
       chara_chat_target_slug: z.string().nullable(),
     }),
-    privileged: [privileged.findProfileImportTarget, privileged.makeThumbnail],
+    privileged: [privileged.findProfileImportTarget, privileged.makeThumbnail, privileged.makeHandoverVariant],
     async handler(ctx, args) {
       const dataIn: ProfileData =
         args.sync_to_chara_chat === undefined
@@ -4312,7 +4499,7 @@ export const Actions = {
       duplicate: z.boolean(),
       chara_chat_sync_request_id: z.string().nullable(),
     }),
-    privileged: [privileged.findProfileImportTarget, privileged.makeThumbnail],
+    privileged: [privileged.findProfileImportTarget, privileged.makeThumbnail, privileged.makeHandoverVariant],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const existing = await db
@@ -4412,7 +4599,7 @@ export const Actions = {
       chara_chat_sync_request_id: z.string().nullable(),
       chara_chat_target_slug: z.string().nullable(),
     }),
-    privileged: [privileged.findProfileImportTarget, privileged.makeThumbnail],
+    privileged: [privileged.findProfileImportTarget, privileged.makeThumbnail, privileged.makeHandoverVariant],
     async handler(
       ctx,
       args,
@@ -5051,7 +5238,7 @@ export const Actions = {
       theme_color_candidate: z.string().max(20).nullable().default(null),
     }),
     response: z.object({ image_id: z.string(), url: z.string().nullable() }),
-    privileged: [privileged.makeThumbnail],
+    privileged: [privileged.makeThumbnail, privileged.makeHandoverVariant],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const row = await getRow(ctx, args.profile_id);
@@ -5108,7 +5295,7 @@ export const Actions = {
       theme_color_candidate: z.string().max(20).nullable().default(null),
     }),
     response: z.object({ image_id: z.string() }),
-    privileged: [privileged.makeThumbnail],
+    privileged: [privileged.makeThumbnail, privileged.makeHandoverVariant],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const row = await getRow(ctx, args.profile_id);
@@ -5154,7 +5341,7 @@ export const Actions = {
       theme_color_candidate: z.string().max(20).nullable().default(null),
     }),
     response: z.object({ ok: z.literal(true) }),
-    privileged: [privileged.makeThumbnail],
+    privileged: [privileged.makeThumbnail, privileged.makeHandoverVariant],
     async handler(ctx, args): Promise<{ ok: true }> {
       const db = ctx.db<typeof schema>();
       const row = await getRow(ctx, args.profile_id);
@@ -5366,7 +5553,7 @@ export const Actions = {
       phrase: z.string(),
       profile_name: z.string(),
     }),
-    privileged: [privileged.makeThumbnail],
+    privileged: [privileged.makeThumbnail, privileged.makeHandoverVariant],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const row = await getRow(ctx, args.profile_id);
@@ -5895,7 +6082,7 @@ export const Actions = {
       reason: z.string().max(1000).nullable().default(null),
     }),
     response: z.object({ ok: z.literal(true) }),
-    privileged: [privileged.makeThumbnail],
+    privileged: [privileged.makeThumbnail, privileged.makeHandoverVariant],
     async handler(ctx, args): Promise<{ ok: true }> {
       const db = ctx.db<typeof schema>();
       const rows = await db
@@ -6791,11 +6978,23 @@ export const Actions = {
   // 二段構え: pass the optional `ids` array to fetch full bodies for
   // only those profiles (e.g. the ones listProfileStubs showed as
   // changed); omit it to get every non-deleted profile, as before.
+  // CR-30/CR-31 (rebuilt): THIS action's output — and no other
+  // action's — additionally carries thumb_base64 on the primary image
+  // entry when that entry is an upload: the base64 of the dedicated
+  // handover variant (WebP, longest side <= 512px, <= 15,000 decoded
+  // bytes, <= 20,000 base64 chars; see ensureHandoverBase64). The
+  // variant is normally pre-generated with the display thumbnail;
+  // when missing it is generated here on the spot (safety net), and
+  // when no variant can fit the caps the field is omitted entirely.
+  // include_thumb_base64: false turns the attachment off completely
+  // (no variant work at all); the default true keeps the output
+  // exactly as before.
   exportAllProfiles: defineAction({
     description:
-      "Bulk export for the character-chat import: returns non-deleted avatar profiles in a single response. Each entry has the profile id, name, and updated_at, plus the complete avatar-profile v1.0 profile body (same shape as getProfile, images include file and url). Pass the optional ids array to return only those profiles (two-stage diff: listProfileStubs first, then fetch only the changed ones); omit ids to return every non-deleted profile. Read-only; trashed profiles are excluded, matching the import mediator's existing target range.",
+      "Bulk export for the character-chat import: returns non-deleted avatar profiles in a single response. Each entry has the profile id, name, and updated_at, plus the complete avatar-profile v1.0 profile body (same shape as getProfile, images include file and url). CR-30/CR-31 (rebuilt): when a profile's primary image is an uploaded image, its entry in THIS export only also carries thumb_base64 — the base64 of a dedicated handover variant (WebP, longest side <= 512px, decoded <= 15,000 bytes, base64 <= 20,000 chars), pre-generated with the display thumbnail and generated on demand here when missing; the field is omitted when no variant fits those caps, and never appears on URL primaries or in getProfile / listProfiles / exportProfile output. Pass the optional ids array to return only those profiles (two-stage diff: listProfileStubs first, then fetch only the changed ones); omit ids to return every non-deleted profile. Pass include_thumb_base64: false to skip the handover variant entirely — no thumb_base64 is attached and no variant generation runs (callers that move the image through getProfileImageChunk instead, like the chara-chat sync mediator, use this so the export response does not carry payload they never read). Read-only; trashed profiles are excluded, matching the import mediator's existing target range.",
     request: z.object({
       ids: z.array(z.string().min(1)).max(500).optional(),
+      include_thumb_base64: z.boolean().default(true),
     }),
     response: z.object({
       count: z.number(),
@@ -6804,10 +7003,11 @@ export const Actions = {
           id: z.string(),
           name: z.string(),
           updated_at: z.string(),
-          profile: profileOutSchema,
+          profile: exportAllProfileOutSchema,
         }),
       ),
     }),
+    privileged: [privileged.makeThumbnail, privileged.makeHandoverVariant],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const rows = await db
@@ -6834,11 +7034,48 @@ export const Actions = {
             counts: countsByProfile.get(r.id) ?? ZERO_PENDING_COUNTS,
             catInfo: catInfoByProfile.get(r.id),
           });
+          // CR-30/CR-31 (rebuilt): attach the handover variant to the
+          // primary image entry — only when that entry is the primary
+          // AND is an upload. ensureHandoverBase64 uses the
+          // pre-generated variant when one exists, generates it on
+          // the spot otherwise (safety net), re-verifies both caps,
+          // and returns null when no variant fits — the field is
+          // then omitted entirely. Nothing else in the profile body
+          // changes (thumb_url, categories, category_ids untouched).
+          // The primary is resolved from the profile body toProfileOut
+          // already built (the row's JSON is not parsed a second
+          // time): only the entry flagged is_primary counts — no
+          // image_base fallback and no first-image fallback, so the
+          // default export output stays byte-for-byte identical to
+          // the pre-unification behavior for profiles without an
+          // is_primary entry. (getProfileImageChunk keeps its own
+          // findPrimaryImageEntry ?? images[0] resolution.)
+          // include_thumb_base64: false skips this entirely — no
+          // variant is attached and ensureHandoverBase64 (and its
+          // privileged call) never runs.
+          const primary =
+            profile.images.find((i) => i.is_primary) ?? null;
+          let images = profile.images;
+          if (
+            args.include_thumb_base64 &&
+            primary &&
+            primary.source === "upload" &&
+            primary.blob_key
+          ) {
+            const variant = await ensureHandoverBase64(ctx, primary);
+            if (variant) {
+              images = profile.images.map((img) =>
+                img.id === primary.id
+                  ? { ...img, thumb_base64: variant.base64 }
+                  : img,
+              );
+            }
+          }
           return {
             id: r.id,
             name: r.name,
             updated_at: r.updatedAt.toISOString(),
-            profile,
+            profile: { ...profile, images },
           };
         }),
       );
@@ -6851,7 +7088,7 @@ export const Actions = {
       "Imports an avatar-profile JSON text as a new profile (new id; embedded blob images are kept as file references). CR-16: voice.reserved is accepted as false or true on import and normalized to true on save (it is only a reservation flag for a future voice feature); all other validation stays strict. A format_version present in the file must be \"1.0\" — any other version is rejected (a missing format_version is accepted as before). Preparation items still \"pending\" at import time are stored as \"failed\" with a retry note, because no request exists for them in this app. Categories: when the JSON carries a `categories` field (name paths such as [[\"ゲーム\",\"任天堂\",\"シリーズ名\"]]), each path is resolved against this app's category tree — same-named categories under the same parent are reused, missing levels (including intermediate ones) are created — and the deepest category of each path is assigned with ancestor exclusion applied. A present field (even an empty array) is authoritative; an absent field leaves categories untouched (the new profile starts unassigned).",
     request: z.object({ json: z.string().min(2).max(2_000_000) }),
     response: z.object({ id: z.string(), name: z.string() }),
-    privileged: [privileged.makeThumbnail],
+    privileged: [privileged.makeThumbnail, privileged.makeHandoverVariant],
     async handler(ctx, args) {
       let raw: Record<string, unknown>;
       try {
@@ -7324,6 +7561,133 @@ export const Actions = {
       // profiles. They are personal data and are not part of this
       // publication, so this action intentionally seeds nothing.
       return { seeded: false, count: 0 };
+    },
+  }),
+
+  // Chunked transfer for the chara-chat image handover: returns one
+  // 6,000-character slice of the primary image's handover thumbnail
+  // base64 — the exact same variant exportAllProfiles attaches as
+  // thumb_base64, obtained through the exact same path
+  // (ensureHandoverBase64), so concatenating chunks 0..chunk_count-1
+  // reproduces that thumb_base64 byte for byte. The receiver verifies
+  // each chunk with chunk_sha256 (sha256 of the chunk's base64 string,
+  // UTF-8) and the reassembled image with total_sha256 (sha256 of the
+  // decoded WebP bytes). The totals (total_sha256 / total_bytes) are
+  // the host-computed values ensureHandoverBase64 passes through —
+  // the full payload is never decoded or re-hashed here. Trashed
+  // profiles are out of scope.
+  getProfileImageChunk: defineAction({
+    description:
+      "Chunked transfer for the character-chat image handover: returns one 6,000-character chunk (0-based index) of a profile's primary image handover thumbnail base64 — the same dedicated variant exportAllProfiles attaches as thumb_base64 (WebP, longest side <= 512px, base64 <= 20,000 chars), fetched through the same ensureHandoverBase64 path so the chunks concatenate back to that exact base64. Success returns ok:true with the chunk data, chunk_count, chunk_sha256 (sha256 hex of the chunk's base64 string as UTF-8), total_sha256 (sha256 hex of the decoded WebP image bytes), total_chars (full base64 length), total_bytes (decoded byte count), and mime \"image/webp\". A profile with no image returns ok:false reason \"no_image\"; when no handover variant can be made (e.g. the primary is not an uploaded image) ok:false reason \"no_handover_image\"; an out-of-range index returns ok:false reason \"index_out_of_range\" together with chunk_count. Read-only; trashed profiles are excluded.",
+    request: z.object({
+      profile_id: z.string().min(1),
+      index: z.number().int(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      index: z.number().nullable(),
+      chunk_count: z.number().nullable(),
+      data: z.string().nullable(),
+      chunk_sha256: z.string().nullable(),
+      total_sha256: z.string().nullable(),
+      total_chars: z.number().nullable(),
+      total_bytes: z.number().nullable(),
+      mime: z.string().nullable(),
+      reason: z.string().optional(),
+    }),
+    privileged: [privileged.makeHandoverVariant],
+    async handler(
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      index: number | null;
+      chunk_count: number | null;
+      data: string | null;
+      chunk_sha256: string | null;
+      total_sha256: string | null;
+      total_chars: number | null;
+      total_bytes: number | null;
+      mime: string | null;
+      reason?: string;
+    }> {
+      const sha256Hex = async (bytes: Uint8Array): Promise<string> => {
+        const digest = await crypto.subtle.digest("SHA-256", bytes);
+        return [...new Uint8Array(digest)]
+          .map((b) => b.toString(16).padStart(2, "0"))
+          .join("");
+      };
+      const failure = (
+        reason: string,
+        chunkCount: number | null,
+        totals: {
+          total_sha256: string | null;
+          total_chars: number | null;
+          total_bytes: number | null;
+        } = { total_sha256: null, total_chars: null, total_bytes: null },
+      ) => ({
+        ok: false,
+        index: args.index,
+        chunk_count: chunkCount,
+        data: null,
+        chunk_sha256: null,
+        total_sha256: totals.total_sha256,
+        total_chars: totals.total_chars,
+        total_bytes: totals.total_bytes,
+        mime: null,
+        reason,
+      });
+      const db = ctx.db<typeof schema>();
+      // Trashed profiles are out of scope, same as the export.
+      const rows = await db
+        .select()
+        .from(schema.profiles)
+        .where(
+          and(
+            eq(schema.profiles.id, args.profile_id),
+            isNull(schema.profiles.deletedAt),
+          ),
+        )
+        .limit(1);
+      const row = rows[0];
+      if (!row) throw new Error("プロファイルが見つかりません。");
+      const data = parseData(row.data);
+      // Primary resolution unified with exportAllProfiles:
+      // findPrimaryImageEntry, else the first image.
+      const primary =
+        findPrimaryImageEntry(data) ?? data.images[0] ?? null;
+      if (!primary) return failure("no_image", null);
+      // Same path as exportAllProfiles' thumb_base64 attachment, so
+      // the base64 obtained here is byte-identical to the export's.
+      // The totals come straight from the variant the host computed —
+      // no full-payload decode, no re-hash of the whole string.
+      const variant = await ensureHandoverBase64(ctx, primary);
+      if (!variant) return failure("no_handover_image", null);
+      const CHUNK_CHARS = 6000;
+      const totalChars = variant.base64.length;
+      const chunkCount = Math.ceil(totalChars / CHUNK_CHARS);
+      if (args.index < 0 || args.index >= chunkCount) {
+        return failure("index_out_of_range", chunkCount, {
+          total_sha256: variant.total_sha256,
+          total_chars: totalChars,
+          total_bytes: variant.byte_length,
+        });
+      }
+      const chunk = variant.base64.slice(
+        args.index * CHUNK_CHARS,
+        (args.index + 1) * CHUNK_CHARS,
+      );
+      return {
+        ok: true,
+        index: args.index,
+        chunk_count: chunkCount,
+        data: chunk,
+        chunk_sha256: await sha256Hex(new TextEncoder().encode(chunk)),
+        total_sha256: variant.total_sha256,
+        total_chars: totalChars,
+        total_bytes: variant.byte_length,
+        mime: "image/webp",
+      };
     },
   }),
 } satisfies ActionsModule;

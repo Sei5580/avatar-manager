@@ -90,6 +90,54 @@ export const privileged = definePrivilegedContracts({
       reason: z.string().nullable(),
     }),
   },
+  // CR-30/CR-31 (rebuilt on v1.9): the chara-chat handover variant.
+  // exportAllProfiles attaches the primary image's data to its output
+  // as base64 (thumb_base64) ONLY as a dedicated small variant: WebP,
+  // longest side <= max_size px, decoded size <= max_bytes, base64
+  // length <= max_base64_chars. The variant is stored content-
+  // addressed under handover/<hash>.webp (same key scheme as thumbs/).
+  // Like makeThumbnail, all byte IO lives here on the host: when a
+  // variant blob already exists at variant_key it is read back,
+  // checked against the size caps by length only, and returned as-is
+  // (already_stored=true); otherwise the source blob is re-encoded —
+  // quality is stepped down first, then the dimensions — until the
+  // caps are met, and the caller stores the returned bytes under
+  // variant_key via ctx.blobs.put. When no encoding fits, ok=false
+  // and the caller simply omits thumb_base64. total_sha256 is the
+  // sha256 hex of the decoded variant bytes, computed here on the
+  // host on both the read-back and the generation path, so callers
+  // never have to decode or re-hash the payload themselves.
+  makeHandoverVariant: {
+    request: z.object({
+      // The calling space's own directory (runtime-provided ctx.spaceDir),
+      // under which blobs/objects holds the stored blob bytes.
+      space_dir: z.string().min(1).max(2000),
+      // Stored blob key of the source (uploaded) image.
+      blob_key: z.string().min(1).max(2000),
+      // Content-addressed key the variant blob lives under
+      // (handover/<hash>.webp).
+      variant_key: z.string().min(1).max(2000),
+      // Maximum width/height of the variant in pixels.
+      max_size: z.number().int().min(16).max(2048),
+      // Maximum decoded byte size of the variant.
+      max_bytes: z.number().int().min(100).max(1000000),
+      // Maximum base64 character length of the variant.
+      max_base64_chars: z.number().int().min(100).max(2000000),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      data_base64: z.string().nullable(),
+      byte_length: z.number().nullable(),
+      // sha256 hex of the decoded variant bytes (null when ok=false).
+      total_sha256: z.string().nullable(),
+      width: z.number().nullable(),
+      height: z.number().nullable(),
+      // True when the returned bytes were read back from the already
+      // stored variant blob (the caller then stores nothing).
+      already_stored: z.boolean(),
+      reason: z.string().nullable(),
+    }),
+  },
 });
 
 // R-13: makeThumbnail fetches user-supplied image URLs from the host,
@@ -123,6 +171,31 @@ function isBlockedFetchHost(hostname: string): boolean {
     return false;
   }
   return false;
+}
+
+// Reads one stored blob's bytes from the host-side blob store.
+// Blob objects live at blobs/objects/<sha256(key)[0:2]>/<sha256(key)>
+// (see the runtime's blob client); older stores kept the object at
+// blobs/objects/<key> directly, so both paths are tried. Returns null
+// when no object exists for the key.
+async function readBlobObject(
+  spaceDir: string,
+  key: string,
+): Promise<Buffer | null> {
+  const objectsRoot = join(spaceDir, "blobs", "objects");
+  const objectId = createHash("sha256").update(key, "utf8").digest("hex");
+  const candidates = [join(objectsRoot, objectId.slice(0, 2), objectId)];
+  if (!key.includes("..")) {
+    candidates.push(join(objectsRoot, key));
+  }
+  for (const p of candidates) {
+    try {
+      return await readFile(p);
+    } catch {
+      // try the next candidate path
+    }
+  }
+  return null;
 }
 
 // Action names a space's server entry defines, extracted from its
@@ -222,25 +295,7 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
     try {
       let bytes: Buffer | Uint8Array | null = null;
       if (args.blob_key) {
-        // Blob objects live at blobs/objects/<sha256(key)[0:2]>/<sha256(key)>
-        // (see the runtime's blob client); older stores kept the object
-        // at blobs/objects/<key> directly, so try both.
-        const objectsRoot = join(args.space_dir, "blobs", "objects");
-        const objectId = createHash("sha256")
-          .update(args.blob_key, "utf8")
-          .digest("hex");
-        const candidates = [join(objectsRoot, objectId.slice(0, 2), objectId)];
-        if (!args.blob_key.includes("..")) {
-          candidates.push(join(objectsRoot, args.blob_key));
-        }
-        for (const p of candidates) {
-          try {
-            bytes = await readFile(p);
-            break;
-          } catch {
-            // try the next candidate path
-          }
-        }
+        bytes = await readBlobObject(args.space_dir, args.blob_key);
         if (!bytes) return fail("blob object not found");
       } else if (args.source_url) {
         let u: URL;
@@ -303,6 +358,105 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
     } catch (e) {
       return fail(
         e instanceof Error ? e.message.slice(0, 200) : "thumbnail failed",
+      );
+    }
+  },
+
+  async makeHandoverVariant(args) {
+    const fail = (reason: string) => ({
+      ok: false,
+      data_base64: null,
+      byte_length: null,
+      total_sha256: null,
+      width: null,
+      height: null,
+      already_stored: false,
+      reason,
+    });
+    const MAX_SOURCE_BYTES = 12 * 1024 * 1024;
+    const fits = (byteLength: number, base64Length: number) =>
+      byteLength <= args.max_bytes && base64Length <= args.max_base64_chars;
+    const sha256Hex = (bytes: Buffer | Uint8Array) =>
+      createHash("sha256").update(bytes).digest("hex");
+    try {
+      // Already generated? Read the variant blob back and hand it
+      // over as-is when its size still fits the caps. The check is by
+      // length only (decoded bytes and base64 characters): the stored
+      // bytes are exactly what a previous generation produced and
+      // validated, so re-decoding them here would only repeat work.
+      // A variant whose length no longer fits falls through to
+      // regeneration and the caller overwrites it.
+      const existing = await readBlobObject(args.space_dir, args.variant_key);
+      if (existing) {
+        const b64 = Buffer.from(existing).toString("base64");
+        if (fits(existing.length, b64.length)) {
+          return {
+            ok: true,
+            data_base64: b64,
+            byte_length: existing.length,
+            total_sha256: sha256Hex(existing),
+            width: null,
+            height: null,
+            already_stored: true,
+            reason: null,
+          };
+        }
+      }
+      const bytes = await readBlobObject(args.space_dir, args.blob_key);
+      if (!bytes) return fail("blob object not found");
+      if (bytes.length > MAX_SOURCE_BYTES) return fail("source too large");
+      // A source that does not decode as an image fails with a stable
+      // reason (the caller treats it as deterministic — see
+      // HANDOVER_DETERMINISTIC_FAILURES in actions.ts).
+      const meta = await new Bun.Image(bytes).metadata().catch(() => null);
+      if (!meta) return fail("source image cannot be decoded");
+      // Same rule as thumbnails: an animated GIF is not converted.
+      if (meta.format === "gif") return fail("gif has no handover variant");
+      const maxDim = Math.max(meta.width, meta.height);
+      // Dimension ladder: start at the largest allowed size (never
+      // upscale), then shrink stepwise. At each size, quality is
+      // stepped down before giving up on that size. The resize for a
+      // size is built ONCE and only the quality varies between the
+      // attempts at that size — verified byte-identical to rebuilding
+      // the whole pipeline per attempt (same encoder input, so the
+      // same output bytes).
+      const startSize = Math.min(args.max_size, maxDim);
+      const sizes: number[] = [];
+      for (const s of [startSize, 384, 256, 192, 128, 96, 64, 48, 32, 16]) {
+        if (s <= startSize && !sizes.includes(s)) sizes.push(s);
+      }
+      const qualities = [80, 70, 60, 50, 40, 30, 20, 10, 5];
+      for (const size of sizes) {
+        const img = new Bun.Image(bytes);
+        const pipeline =
+          size < maxDim
+            ? img.resize(size, size, { fit: "inside" })
+            : img;
+        for (const quality of qualities) {
+          const out = await pipeline.webp({ quality }).bytes();
+          const b64Length = Math.ceil(out.length / 3) * 4;
+          if (!fits(out.length, b64Length)) continue;
+          return {
+            ok: true,
+            data_base64: Buffer.from(out).toString("base64"),
+            byte_length: out.length,
+            total_sha256: sha256Hex(out),
+            // No extra metadata parse just for the dimensions: when
+            // no resize happened they are the source's own, otherwise
+            // they are not known exactly without re-parsing — null.
+            width: size < maxDim ? null : meta.width,
+            height: size < maxDim ? null : meta.height,
+            already_stored: false,
+            reason: null,
+          };
+        }
+      }
+      return fail("no encoding fits within the handover limits");
+    } catch (e) {
+      return fail(
+        e instanceof Error
+          ? e.message.slice(0, 200)
+          : "handover variant failed",
       );
     }
   },
