@@ -41,6 +41,26 @@ export const switchRequests = sqliteTable("switch_requests", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 });
 
+// Categories for organizing profiles (same mechanism as the chara-chat
+// app): an adjacency list — each row points at its parent via parent_id
+// (null = top level), depth unlimited. No DB foreign keys by design;
+// cycle prevention is validated server-side. Deleting a category
+// reparents its children to the deleted category's parent.
+export const categories = sqliteTable("categories", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  parentId: text("parent_id"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+// Profile ↔ category assignments. A profile may hold several
+// categories; ancestor exclusion applies (when a descendant is
+// assigned, its ancestors are not stored — enforced server-side).
+export const profileCategories = sqliteTable("profile_categories", {
+  profileId: text("profile_id").notNull(),
+  categoryId: text("category_id").notNull(),
+});
+
 // Small key/value store for UI preferences that must survive a reload
 // (e.g. the profile list's display mode and sort order). The artifact
 // runs in a sandboxed iframe where localStorage is denied, so these

@@ -471,6 +471,11 @@ const profileInputSchema = z.object({
   name: z.string().trim().min(1).max(100),
   data: profileDataSchema,
   favorite: z.boolean().default(false),
+  // Category assignments by local category id (create/register only;
+  // the edit form uses setProfileCategories). When present, the ids
+  // replace the new profile's assignments with ancestor exclusion
+  // applied server-side; when absent, the profile starts unassigned.
+  category_ids: z.array(z.string().min(1)).max(100).optional(),
   // CR-24: the create/edit form's 「キャラチャットに反映する」 checkbox.
   // When true, the save also queues a chara_chat_sync request for the
   // profile (and kicks the mediator) — but only if an import target is
@@ -1517,6 +1522,9 @@ async function purgeTrashedProfileRow(
   await db
     .delete(schema.switchRequests)
     .where(eq(schema.switchRequests.profileId, row.id));
+  await db
+    .delete(schema.profileCategories)
+    .where(eq(schema.profileCategories.profileId, row.id));
   await db.delete(schema.profiles).where(eq(schema.profiles.id, row.id));
   for (const key of deletableKeys) {
     try {
@@ -2853,6 +2861,15 @@ const profileOutSchema = z.object({
   // never chosen) and the last completed reflection time (null = never).
   chara_chat_sync: z.boolean().nullable(),
   chara_chat_synced_at: z.string().nullable(),
+  // Categories assigned to this profile, in the shared JSON form:
+  // name paths of the directly assigned (deepest) categories only,
+  // e.g. [["ゲーム","任天堂","シリーズ名"]]. The category tree itself is
+  // not carried; paths fully determine it on import.
+  categories: z.array(z.array(z.string())),
+  // The local ids behind `categories`, for this app's own assignment
+  // UI (checkbox state). Ids are app-local and are NOT part of the
+  // exported file form (exportProfile writes only the name paths).
+  category_ids: z.array(z.string()),
   favorite: z.boolean(),
   is_active: z.boolean(),
   is_default: z.boolean(),
@@ -3225,6 +3242,9 @@ async function toProfileOut(
     // CR-25: precomputed pending counts (listProfiles batches these);
     // when omitted they are queried per profile as before.
     counts?: { pending_switch_count: number; pending_apply_count: number };
+    // Precomputed category assignments (list paths batch these);
+    // when omitted they are loaded for this profile alone.
+    catInfo?: ProfileCategoryInfo;
   },
 ): Promise<z.infer<typeof profileOutSchema>> {
   const data = parseData(row.data);
@@ -3295,6 +3315,12 @@ async function toProfileOut(
   } else {
     images = await Promise.all(data.images.map(mapImage));
   }
+  const catInfo =
+    opts?.catInfo ??
+    (await categoryInfoForProfiles(ctx, [row.id])).get(row.id) ?? {
+      ids: [],
+      paths: [],
+    };
   // CR-25 light form: truncate/empty the fields the list never shows
   // in full (the focus overview reads at most ~400 chars of background
   // text / link summary; avatar_memory and video_notes are not shown
@@ -3342,6 +3368,8 @@ async function toProfileOut(
     candidate_id: data.candidate_id,
     chara_chat_sync: data.chara_chat_sync ?? null,
     chara_chat_synced_at: data.chara_chat_synced_at ?? null,
+    categories: catInfo.paths,
+    category_ids: catInfo.ids,
     favorite: row.favorite,
     is_active: row.isActive,
     is_default: row.isDefault,
@@ -3395,6 +3423,191 @@ async function getRow(ctx: Ctx, id: string): Promise<ProfileRow> {
   const row = rows[0];
   if (!row) throw new Error("プロファイルが見つかりません。");
   return row;
+}
+
+// ---------------------------------------------------------------------------
+// Categories (same mechanism as the chara-chat app): adjacency list via
+// parent_id (null = top level, depth unlimited), no DB foreign keys —
+// cycle prevention and ancestor exclusion are enforced here. Profiles
+// store only the ids of their directly assigned (deepest) categories;
+// the shared JSON form carries categories as name paths
+// ([["ゲーム","任天堂","シリーズ名"]]) so ids never leave this app.
+// ---------------------------------------------------------------------------
+
+type CategoryRow = typeof schema.categories.$inferSelect;
+
+async function loadCategories(ctx: Ctx): Promise<CategoryRow[]> {
+  const db = ctx.db<typeof schema>();
+  return await db.select().from(schema.categories);
+}
+
+function categoryById(
+  cats: CategoryRow[],
+): Map<string, CategoryRow> {
+  return new Map(cats.map((c) => [c.id, c]));
+}
+
+// Ids of every descendant of `id` (excluding `id` itself).
+function categoryDescendantIds(cats: CategoryRow[], id: string): Set<string> {
+  const childrenOf = new Map<string, string[]>();
+  for (const c of cats) {
+    if (c.parentId) {
+      const list = childrenOf.get(c.parentId) ?? [];
+      list.push(c.id);
+      childrenOf.set(c.parentId, list);
+    }
+  }
+  const out = new Set<string>();
+  const queue = [id];
+  while (queue.length > 0) {
+    const cur = queue.shift() as string;
+    for (const child of childrenOf.get(cur) ?? []) {
+      if (!out.has(child)) {
+        out.add(child);
+        queue.push(child);
+      }
+    }
+  }
+  return out;
+}
+
+// Ids of every ancestor of `id` (excluding `id` itself), nearest first.
+function categoryAncestorIds(cats: CategoryRow[], id: string): string[] {
+  const byId = categoryById(cats);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  let cur = byId.get(id)?.parentId ?? null;
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    out.push(cur);
+    cur = byId.get(cur)?.parentId ?? null;
+  }
+  return out;
+}
+
+// The name path of a category, root first: ["ゲーム","任天堂","シリーズ名"].
+function categoryNamePath(cats: CategoryRow[], id: string): string[] {
+  const byId = categoryById(cats);
+  const names: string[] = [];
+  const seen = new Set<string>();
+  let cur: string | null = id;
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    const row = byId.get(cur);
+    if (!row) break;
+    names.unshift(row.name);
+    cur = row.parentId;
+  }
+  return names;
+}
+
+// Ancestor exclusion: when a set holds both a category and one of its
+// descendants, the ancestor is dropped (the descendant wins).
+function normalizeCategoryIds(
+  cats: CategoryRow[],
+  ids: string[],
+): string[] {
+  const unique = [...new Set(ids)];
+  const drop = new Set<string>();
+  for (const id of unique) {
+    for (const anc of categoryAncestorIds(cats, id)) {
+      if (unique.includes(anc)) drop.add(anc);
+    }
+  }
+  return unique.filter((id) => !drop.has(id));
+}
+
+type ProfileCategoryInfo = { ids: string[]; paths: string[][] };
+
+// Directly assigned category ids + name paths per profile, batched:
+// two queries total regardless of the number of profiles.
+async function categoryInfoForProfiles(
+  ctx: Ctx,
+  profileIds: string[],
+): Promise<Map<string, ProfileCategoryInfo>> {
+  const out = new Map<string, ProfileCategoryInfo>();
+  for (const pid of profileIds) out.set(pid, { ids: [], paths: [] });
+  if (profileIds.length === 0) return out;
+  const db = ctx.db<typeof schema>();
+  const cats = await loadCategories(ctx);
+  const links = await db
+    .select()
+    .from(schema.profileCategories)
+    .where(inArray(schema.profileCategories.profileId, profileIds));
+  for (const link of links) {
+    const info = out.get(link.profileId);
+    if (!info) continue;
+    info.ids.push(link.categoryId);
+    info.paths.push(categoryNamePath(cats, link.categoryId));
+  }
+  return out;
+}
+
+// Replace a profile's assignments with the given ids, normalized
+// server-side (unknown ids rejected, ancestor exclusion applied).
+async function setProfileCategoryIds(
+  ctx: Ctx,
+  profileId: string,
+  ids: string[],
+): Promise<ProfileCategoryInfo> {
+  const db = ctx.db<typeof schema>();
+  const cats = await loadCategories(ctx);
+  const byId = categoryById(cats);
+  for (const id of ids) {
+    if (!byId.has(id)) throw new Error("存在しないカテゴリが含まれています。");
+  }
+  const normalized = normalizeCategoryIds(cats, ids);
+  await db
+    .delete(schema.profileCategories)
+    .where(eq(schema.profileCategories.profileId, profileId));
+  for (const categoryId of normalized) {
+    await db
+      .insert(schema.profileCategories)
+      .values({ profileId, categoryId });
+  }
+  return {
+    ids: normalized,
+    paths: normalized.map((id) => categoryNamePath(cats, id)),
+  };
+}
+
+// Resolve imported name paths to local category ids: walk each path
+// from the root, reusing a same-named category under the same parent
+// when one exists and creating the missing levels (including
+// intermediate ones) otherwise. The deepest category of each path is
+// assigned; ancestor exclusion is applied to the whole set.
+async function resolveCategoryPaths(
+  ctx: Ctx,
+  paths: string[][],
+): Promise<string[]> {
+  const db = ctx.db<typeof schema>();
+  const cats = await loadCategories(ctx);
+  const assigned: string[] = [];
+  for (const path of paths) {
+    let parentId: string | null = null;
+    let currentId: string | null = null;
+    for (const segment of path) {
+      const existing = cats.find(
+        (c) => c.parentId === parentId && c.name === segment,
+      );
+      if (existing) {
+        currentId = existing.id;
+      } else {
+        currentId = newId("cat");
+        const row: CategoryRow = {
+          id: currentId,
+          name: segment,
+          parentId,
+          createdAt: new Date(),
+        };
+        await db.insert(schema.categories).values(row);
+        cats.push(row);
+      }
+      parentId = currentId;
+    }
+    if (currentId) assigned.push(currentId);
+  }
+  return normalizeCategoryIds(cats, assigned);
 }
 
 const switchRequestOut = z.object({
@@ -3963,6 +4176,9 @@ export const Actions = {
       "Lists avatar profiles (not deleted) in the requested sort order, plus the active profile id and the latest switch requests. CR-25: the list form is lightweight — each profile carries only its primary image entry (with a server-generated WebP thumbnail URL, max 768px, in thumb_url alongside the original url), long background text / link summaries are truncated to the excerpts the list and focus views show, avatar_memory / video_notes are emptied, and pending-request counts are computed with two batched queries for the whole list. Use getProfile for a profile's full body.",
     request: z.object({
       sort: z.enum(["last_used", "name", "created"]).default("last_used"),
+      // Category filter: when set, only profiles assigned to this
+      // category or one of its descendants are listed.
+      category_id: z.string().min(1).optional(),
     }),
     response: z.object({
       profiles: z.array(profileOutSchema),
@@ -3974,10 +4190,27 @@ export const Actions = {
       // F-12: lazily purge trash entries past the 30-day retention.
       await purgeExpiredTrash(ctx);
       const db = ctx.db<typeof schema>();
-      const rows = await db
+      const allRows = await db
         .select()
         .from(schema.profiles)
         .where(isNull(schema.profiles.deletedAt));
+      // Category assignments for the whole list in two queries; they
+      // drive both the category filter and each profile's output.
+      const catInfoByProfile = await categoryInfoForProfiles(
+        ctx,
+        allRows.map((r) => r.id),
+      );
+      let rows = allRows;
+      if (args.category_id) {
+        const cats = await loadCategories(ctx);
+        const wanted = categoryDescendantIds(cats, args.category_id);
+        wanted.add(args.category_id);
+        rows = allRows.filter((r) =>
+          (catInfoByProfile.get(r.id)?.ids ?? []).some((cid) =>
+            wanted.has(cid),
+          ),
+        );
+      }
       const sorted = [...rows].sort((a, b) => {
         if (a.favorite !== b.favorite) return a.favorite ? -1 : 1;
         if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
@@ -3999,6 +4232,7 @@ export const Actions = {
           toProfileOut(ctx, r, {
             light: true,
             counts: countsByProfile.get(r.id) ?? ZERO_PENDING_COUNTS,
+            catInfo: catInfoByProfile.get(r.id),
           }),
         ),
       );
@@ -4046,6 +4280,9 @@ export const Actions = {
           ? args.data
           : { ...args.data, chara_chat_sync: args.sync_to_chara_chat };
       const id = await insertProfile(ctx, args.name, dataIn, { favorite: args.favorite });
+      if (args.category_ids !== undefined) {
+        await setProfileCategoryIds(ctx, id, args.category_ids);
+      }
       // Post-creation queueing (CR-12 flavor_examples, CR-25 thumbnail
       // pre-generation, CR-17 video_transcript), shared with
       // registerProfile — see runPostCreateTasks. CR-24 chara_chat_sync
@@ -4102,6 +4339,9 @@ export const Actions = {
         origin: { ...args.data.origin, type: "auto_saved" },
       };
       const id = await insertProfile(ctx, args.name, data);
+      if (args.category_ids !== undefined) {
+        await setProfileCategoryIds(ctx, id, args.category_ids);
+      }
       // Same post-creation queueing as createProfile (the
       // video_transcript request id is not part of this response).
       const { charaSyncRequestId } = await runPostCreateTasks(
@@ -4677,6 +4917,15 @@ export const Actions = {
       // setting, not state, and is carried over as-is.)
       data.chara_chat_synced_at = null;
       const id = await insertProfile(ctx, `${row.name} のコピー`, data);
+      // The copy keeps the source's category assignments (they are
+      // relational, not part of the profile JSON, so insertProfile
+      // does not carry them).
+      const sourceCats = (
+        await categoryInfoForProfiles(ctx, [args.id])
+      ).get(args.id);
+      if (sourceCats && sourceCats.ids.length > 0) {
+        await setProfileCategoryIds(ctx, id, sourceCats.ids);
+      }
       // D-1/D-3: the copy inherits the source's preparation state but
       // none of its requests — the guarantee queues whatever the copy
       // still needs (link_summary / greeting / video) for the copy
@@ -4738,10 +4987,15 @@ export const Actions = {
       // S6 (R-4): pending counts from the batched openCountsByProfile
       // (full form — the trash list does not use the light form).
       const countsByProfile = await openCountsByProfile(ctx);
+      const catInfoByProfile = await categoryInfoForProfiles(
+        ctx,
+        deleted.map((r) => r.id),
+      );
       const profiles = await Promise.all(
         deleted.map((r) =>
           toProfileOut(ctx, r, {
             counts: countsByProfile.get(r.id) ?? ZERO_PENDING_COUNTS,
+            catInfo: catInfoByProfile.get(r.id),
           }),
         ),
       );
@@ -6411,7 +6665,7 @@ export const Actions = {
 
   exportProfile: defineAction({
     description:
-      "Exports a profile as avatar-profile v1.0 JSON text. include_personal defaults to true so a plain export is lossless (call_user_as and avatar_memory included — D-01); pass false explicitly to leave personal fields out (N-04 choice). CR-25: every image entry keeps its original file / blob_key exactly as stored (for URL-specified images, file IS the original image URL — the chara-chat handover depends on it); the primary image's entry additionally carries thumb_url (the server-generated thumbnail) as extra information — the thumbnail never replaces the original URL.",
+      "Exports a profile as avatar-profile v1.0 JSON text. include_personal defaults to true so a plain export is lossless (call_user_as and avatar_memory included — D-01); pass false explicitly to leave personal fields out (N-04 choice). CR-25: every image entry keeps its original file / blob_key exactly as stored (for URL-specified images, file IS the original image URL — the chara-chat handover depends on it); the primary image's entry additionally carries thumb_url (the server-generated thumbnail) as extra information — the thumbnail never replaces the original URL. The JSON also carries `categories`: the name paths of the profile's directly assigned (deepest) categories, e.g. [[\"ゲーム\",\"任天堂\",\"シリーズ名\"]] — an added field of the shared format (the format identifier stays avatar-profile 1.0); no category ids and no separate tree are exported.",
     request: z.object({
       id: z.string().min(1),
       include_personal: z.boolean().default(true),
@@ -6459,6 +6713,10 @@ export const Actions = {
         },
         origin: out.origin,
         candidate_id: out.candidate_id,
+        // Shared category form: name paths of the directly assigned
+        // (deepest) categories only. No ids, no separate tree — the
+        // importing side rebuilds the tree from the paths.
+        categories: out.categories,
         // F-3 / F-6: carried so a same-app import keeps the memory
         // revision and the deletion records (candidate_id above is
         // exported for completeness but never re-imported — F-7).
@@ -6566,10 +6824,15 @@ export const Actions = {
       // S6 (R-4): pending counts from the batched openCountsByProfile
       // (full form — the export does not use the light form).
       const countsByProfile = await openCountsByProfile(ctx);
+      const catInfoByProfile = await categoryInfoForProfiles(
+        ctx,
+        sorted.map((r) => r.id),
+      );
       const profiles = await Promise.all(
         sorted.map(async (r) => {
           const profile = await toProfileOut(ctx, r, {
             counts: countsByProfile.get(r.id) ?? ZERO_PENDING_COUNTS,
+            catInfo: catInfoByProfile.get(r.id),
           });
           return {
             id: r.id,
@@ -6585,7 +6848,7 @@ export const Actions = {
 
   importProfile: defineAction({
     description:
-      "Imports an avatar-profile JSON text as a new profile (new id; embedded blob images are kept as file references). CR-16: voice.reserved is accepted as false or true on import and normalized to true on save (it is only a reservation flag for a future voice feature); all other validation stays strict. A format_version present in the file must be \"1.0\" — any other version is rejected (a missing format_version is accepted as before). Preparation items still \"pending\" at import time are stored as \"failed\" with a retry note, because no request exists for them in this app.",
+      "Imports an avatar-profile JSON text as a new profile (new id; embedded blob images are kept as file references). CR-16: voice.reserved is accepted as false or true on import and normalized to true on save (it is only a reservation flag for a future voice feature); all other validation stays strict. A format_version present in the file must be \"1.0\" — any other version is rejected (a missing format_version is accepted as before). Preparation items still \"pending\" at import time are stored as \"failed\" with a retry note, because no request exists for them in this app. Categories: when the JSON carries a `categories` field (name paths such as [[\"ゲーム\",\"任天堂\",\"シリーズ名\"]]), each path is resolved against this app's category tree — same-named categories under the same parent are reused, missing levels (including intermediate ones) are created — and the deepest category of each path is assigned with ancestor exclusion applied. A present field (even an empty array) is authoritative; an absent field leaves categories untouched (the new profile starts unassigned).",
     request: z.object({ json: z.string().min(2).max(2_000_000) }),
     response: z.object({ id: z.string(), name: z.string() }),
     privileged: [privileged.makeThumbnail],
@@ -6609,6 +6872,37 @@ export const Actions = {
         throw new Error(
           `対応していない format_version です: ${String(raw.format_version)}（このアプリが扱えるのは 1.0 です）。`,
         );
+      // Shared category form: when the JSON carries a `categories`
+      // field (name paths, e.g. [["ゲーム","任天堂","シリーズ名"]]), the
+      // paths are resolved against this app's category tree after the
+      // insert (missing levels are created) and replace the new
+      // profile's assignments. When the field is absent, the import
+      // does not touch categories at all.
+      const hasCategories = "categories" in raw;
+      let categoryPaths: string[][] = [];
+      if (hasCategories) {
+        const rawCats = raw.categories;
+        const valid =
+          Array.isArray(rawCats) &&
+          rawCats.length <= 50 &&
+          rawCats.every(
+            (p) =>
+              Array.isArray(p) &&
+              p.length >= 1 &&
+              p.length <= 20 &&
+              p.every(
+                (s) =>
+                  typeof s === "string" && s.trim().length >= 1 && s.length <= 100,
+              ),
+          );
+        if (!valid)
+          throw new Error(
+            "categories の形式が正しくありません（カテゴリ名のパスの配列で指定してください）。",
+          );
+        categoryPaths = (rawCats as string[][]).map((p) =>
+          p.map((s) => s.trim()),
+        );
+      }
       const name =
         typeof raw.name === "string" && raw.name.trim()
           ? raw.name.trim().slice(0, 100)
@@ -6685,6 +6979,15 @@ export const Actions = {
       const id = await insertProfile(ctx, name, data, {
         favorite: raw.favorite === true,
       });
+      // Categories from the shared JSON form: resolve the name paths
+      // (creating any missing levels) and assign the deepest category
+      // of each path. An explicitly present field — even an empty
+      // array — is authoritative; an absent field leaves the new
+      // profile unassigned, exactly as imports behaved before.
+      if (hasCategories) {
+        const resolved = await resolveCategoryPaths(ctx, categoryPaths);
+        await setProfileCategoryIds(ctx, id, resolved);
+      }
       // R-14.3: an imported profile may carry preparation items still
       // marked "pending", but no generation request exists for them in
       // this app — they would sit at 準備中 forever. Convert each
@@ -6848,6 +7151,159 @@ export const Actions = {
           set: { value: args.value, updatedAt: now },
         });
       return { ok: true };
+    },
+  }),
+
+  // -- Categories -----------------------------------------------------------
+
+  listCategories: defineAction({
+    description:
+      "Lists every category as a flat adjacency list (id, name, parent_id — null for top level, created_at) plus profile_count: the number of profiles directly assigned to that category. The tree is derived from parent_id; read-only.",
+    request: z.object({}),
+    response: z.object({
+      categories: z.array(
+        z.object({
+          id: z.string(),
+          name: z.string(),
+          parent_id: z.string().nullable(),
+          created_at: z.string(),
+          profile_count: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const cats = await loadCategories(ctx);
+      const links = await db.select().from(schema.profileCategories);
+      const counts = new Map<string, number>();
+      for (const link of links) {
+        counts.set(link.categoryId, (counts.get(link.categoryId) ?? 0) + 1);
+      }
+      const sorted = [...cats].sort((a, b) => {
+        const byCreated = a.createdAt.getTime() - b.createdAt.getTime();
+        return byCreated !== 0 ? byCreated : a.name.localeCompare(b.name, "ja");
+      });
+      return {
+        categories: sorted.map((c) => ({
+          id: c.id,
+          name: c.name,
+          parent_id: c.parentId,
+          created_at: c.createdAt.toISOString(),
+          profile_count: counts.get(c.id) ?? 0,
+        })),
+      };
+    },
+  }),
+
+  createCategory: defineAction({
+    description:
+      "Creates a category, optionally under a parent (parent_id null/absent = top level). Returns the new category id.",
+    request: z.object({
+      name: z.string().trim().min(1).max(100),
+      parent_id: z.string().min(1).nullable().optional(),
+    }),
+    response: z.object({ id: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      if (args.parent_id) {
+        const cats = await loadCategories(ctx);
+        if (!categoryById(cats).has(args.parent_id))
+          throw new Error("親カテゴリが見つかりません。");
+      }
+      const id = newId("cat");
+      await db.insert(schema.categories).values({
+        id,
+        name: args.name,
+        parentId: args.parent_id ?? null,
+        createdAt: new Date(),
+      });
+      ctx.invalidateQueries();
+      return { id };
+    },
+  }),
+
+  updateCategory: defineAction({
+    description:
+      "Renames a category and/or changes its parent. Omit name to keep it; omit parent_id to keep the parent, pass null to move it to the top level. A category cannot become its own parent or move under one of its own descendants (cycle prevention, validated server-side).",
+    request: z.object({
+      id: z.string().min(1),
+      name: z.string().trim().min(1).max(100).optional(),
+      parent_id: z.string().min(1).nullable().optional(),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      const cats = await loadCategories(ctx);
+      const byId = categoryById(cats);
+      const target = byId.get(args.id);
+      if (!target) throw new Error("カテゴリが見つかりません。");
+      if (args.parent_id !== undefined && args.parent_id !== null) {
+        if (!byId.has(args.parent_id))
+          throw new Error("親カテゴリが見つかりません。");
+        if (args.parent_id === args.id)
+          throw new Error("自分自身を親にはできません。");
+        if (categoryDescendantIds(cats, args.id).has(args.parent_id))
+          throw new Error("自分の子孫を親にはできません。");
+      }
+      const patch: { name?: string; parentId?: string | null } = {};
+      if (args.name !== undefined) patch.name = args.name;
+      if (args.parent_id !== undefined) patch.parentId = args.parent_id;
+      if (Object.keys(patch).length > 0) {
+        await db
+          .update(schema.categories)
+          .set(patch)
+          .where(eq(schema.categories.id, args.id));
+      }
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  deleteCategory: defineAction({
+    description:
+      "Deletes a category. Its child categories are reparented to the deleted category's parent (or become top level when it had none), and profiles directly assigned to it lose that assignment (assignments to its descendants are untouched).",
+    request: z.object({ id: z.string().min(1) }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      const cats = await loadCategories(ctx);
+      const target = categoryById(cats).get(args.id);
+      if (!target) throw new Error("カテゴリが見つかりません。");
+      await db
+        .update(schema.categories)
+        .set({ parentId: target.parentId })
+        .where(eq(schema.categories.parentId, args.id));
+      await db
+        .delete(schema.profileCategories)
+        .where(eq(schema.profileCategories.categoryId, args.id));
+      await db
+        .delete(schema.categories)
+        .where(eq(schema.categories.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  setProfileCategories: defineAction({
+    description:
+      "Replaces a profile's category assignments with the given category ids. Ancestor exclusion is normalized server-side: when the set holds both a category and one of its descendants, the ancestor is dropped. Returns the normalized ids and their name paths.",
+    request: z.object({
+      profile_id: z.string().min(1),
+      category_ids: z.array(z.string().min(1)).max(100),
+    }),
+    response: z.object({
+      category_ids: z.array(z.string()),
+      categories: z.array(z.array(z.string())),
+    }),
+    async handler(ctx, args) {
+      await getRow(ctx, args.profile_id);
+      const info = await setProfileCategoryIds(
+        ctx,
+        args.profile_id,
+        args.category_ids,
+      );
+      ctx.invalidateQueries();
+      return { category_ids: info.ids, categories: info.paths };
     },
   }),
 
