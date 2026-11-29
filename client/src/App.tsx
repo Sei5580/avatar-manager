@@ -2247,6 +2247,8 @@ function ProfileCard({
           <p className="mt-0.5 truncate text-xs" style={{ color: "var(--dim)" }}>
             呼び方: {profile.call_user_as ?? "未設定（既定）"} ／ 最終使用:{" "}
             {profile.last_used_at ? fmtDate(profile.last_used_at) : "未使用"}
+            {profile.categories.length > 0 &&
+              ` ／ カテゴリ: ${profile.categories.map((p) => p.join("/")).join("、")}`}
           </p>
         </div>
         {error && (
@@ -2844,6 +2846,648 @@ function nameMatchesSearch(name: string, query: string): boolean {
   return foldKana(name).includes(foldKana(query));
 }
 
+// ---------------------------------------------------------------------------
+// Categories (same mechanism as the chara-chat app): the server stores
+// an adjacency list (parent_id); the tree, ancestors, and descendants
+// are derived here for display. Profiles carry only the name paths of
+// their directly assigned categories plus the local ids.
+// ---------------------------------------------------------------------------
+
+type Category = ApiResponse<typeof api, "listCategories">["categories"][number];
+
+type CategoryNode = { category: Category; children: CategoryNode[] };
+
+function buildCategoryTree(categories: Category[]): CategoryNode[] {
+  const byId = new Map(categories.map((c) => [c.id, c]));
+  const nodes = new Map<string, CategoryNode>(
+    categories.map((c) => [c.id, { category: c, children: [] }]),
+  );
+  const roots: CategoryNode[] = [];
+  for (const c of categories) {
+    const node = nodes.get(c.id);
+    if (!node) continue;
+    const parent =
+      c.parent_id && byId.has(c.parent_id) ? nodes.get(c.parent_id) : undefined;
+    if (parent) parent.children.push(node);
+    else roots.push(node);
+  }
+  return roots;
+}
+
+function categoryDescendantIdSet(
+  categories: Category[],
+  id: string,
+): Set<string> {
+  const out = new Set<string>();
+  const queue = [id];
+  while (queue.length > 0) {
+    const cur = queue.shift() as string;
+    for (const c of categories) {
+      if (c.parent_id === cur && !out.has(c.id)) {
+        out.add(c.id);
+        queue.push(c.id);
+      }
+    }
+  }
+  return out;
+}
+
+function categoryAncestorIds(categories: Category[], id: string): string[] {
+  const byId = new Map(categories.map((c) => [c.id, c]));
+  const out: string[] = [];
+  const seen = new Set<string>();
+  let cur = byId.get(id)?.parent_id ?? null;
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    out.push(cur);
+    cur = byId.get(cur)?.parent_id ?? null;
+  }
+  return out;
+}
+
+function categoryPathLabel(categories: Category[], id: string): string {
+  const byId = new Map(categories.map((c) => [c.id, c]));
+  const names: string[] = [];
+  const seen = new Set<string>();
+  let cur: string | null = id;
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    const row = byId.get(cur);
+    if (!row) break;
+    names.unshift(row.name);
+    cur = row.parent_id;
+  }
+  return names.join(" / ");
+}
+
+// Flattened tree order (for select options), each with its full path.
+function flattenCategoryTree(
+  categories: Category[],
+): { id: string; label: string; depth: number }[] {
+  const out: { id: string; label: string; depth: number }[] = [];
+  const walk = (nodes: CategoryNode[], depth: number) => {
+    for (const n of nodes) {
+      out.push({
+        id: n.category.id,
+        label: categoryPathLabel(categories, n.category.id),
+        depth,
+      });
+      walk(n.children, depth + 1);
+    }
+  };
+  walk(buildCategoryTree(categories), 0);
+  return out;
+}
+
+function CategoryChips({ paths }: { paths: string[][] }) {
+  if (paths.length === 0) return null;
+  return (
+    <span className="flex flex-wrap gap-1">
+      {paths.map((p) => (
+        <span
+          key={p.join("/")}
+          className="inline-block rounded-full px-2 py-0.5 text-xs font-semibold"
+          style={{
+            background: "var(--surface-alt)",
+            border: "1px solid var(--border)",
+            color: "var(--text)",
+          }}
+        >
+          {p.join(" / ")}
+        </span>
+      ))}
+    </span>
+  );
+}
+
+// Hierarchical checkbox tree for assigning categories to a profile.
+// Ancestor exclusion: checking a category unchecks its ancestors, and
+// a category with a checked descendant cannot be checked (disabled) —
+// the server applies the same normalization on save.
+function CategoryTreeCheckboxes({
+  categories,
+  selected,
+  onChange,
+}: {
+  categories: Category[];
+  selected: string[];
+  onChange: (ids: string[]) => void;
+}) {
+  const tree = useMemo(() => buildCategoryTree(categories), [categories]);
+  if (categories.length === 0) {
+    return (
+      <p className="text-sm" style={{ color: "var(--dim)" }}>
+        カテゴリがまだありません。一覧画面の「カテゴリ管理」から作成できます。
+      </p>
+    );
+  }
+  const toggle = (id: string, checked: boolean) => {
+    const next = new Set(selected);
+    if (checked) {
+      next.add(id);
+      for (const anc of categoryAncestorIds(categories, id)) next.delete(anc);
+    } else {
+      next.delete(id);
+    }
+    onChange([...next]);
+  };
+  const renderNodes = (nodes: CategoryNode[], depth: number) => (
+    <ul className={depth > 0 ? "ml-5 space-y-1" : "space-y-1"}>
+      {nodes.map((n) => {
+        const id = n.category.id;
+        const checked = selected.includes(id);
+        const blockedByDescendant =
+          !checked &&
+          selected.some((s) => categoryDescendantIdSet(categories, id).has(s));
+        return (
+          <li key={id}>
+            <label
+              className="flex min-h-9 items-center gap-2 text-sm"
+              style={
+                blockedByDescendant
+                  ? { color: "var(--dim)" }
+                  : undefined
+              }
+            >
+              <input
+                type="checkbox"
+                className="h-5 w-5 shrink-0"
+                aria-label={`カテゴリ「${n.category.name}」を割り当てる`}
+                checked={checked}
+                disabled={blockedByDescendant}
+                onChange={(e) => toggle(id, e.target.checked)}
+              />
+              <span className="break-all">{n.category.name}</span>
+              {blockedByDescendant && (
+                <span className="text-xs">（子カテゴリが選択中）</span>
+              )}
+            </label>
+            {n.children.length > 0 && renderNodes(n.children, depth + 1)}
+          </li>
+        );
+      })}
+    </ul>
+  );
+  return renderNodes(tree, 0);
+}
+
+// One row of the category manager: name + profile count, with inline
+// controls for adding a child, renaming, changing the parent, and
+// deleting (children are reparented to this category's parent).
+function CategoryManagerRow({
+  node,
+  categories,
+  depth,
+  onError,
+}: {
+  node: CategoryNode;
+  categories: Category[];
+  depth: number;
+  onError: (msg: string) => void;
+}) {
+  const queryClient = useQueryClient();
+  const c = node.category;
+  const [addingChild, setAddingChild] = useState(false);
+  const [childName, setChildName] = useState("");
+  const [renaming, setRenaming] = useState(false);
+  const [renameText, setRenameText] = useState(c.name);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+
+  const invalidate = () => {
+    void queryClient.invalidateQueries({ queryKey: ["categories"] });
+    void queryClient.invalidateQueries({ queryKey: ["profiles"] });
+  };
+  const createMut = useMutation({
+    mutationFn: async () =>
+      await api.createCategory({ name: childName.trim(), parent_id: c.id }),
+    onSuccess: () => {
+      setChildName("");
+      setAddingChild(false);
+      invalidate();
+    },
+    onError: (e) =>
+      onError(e instanceof Error ? e.message : "カテゴリの作成に失敗しました。"),
+  });
+  const updateMut = useMutation({
+    mutationFn: async (args: { name?: string; parent_id?: string | null }) =>
+      await api.updateCategory({ id: c.id, ...args }),
+    onSuccess: () => {
+      setRenaming(false);
+      invalidate();
+    },
+    onError: (e) =>
+      onError(e instanceof Error ? e.message : "カテゴリの変更に失敗しました。"),
+  });
+  const deleteMut = useMutation({
+    mutationFn: async () => await api.deleteCategory({ id: c.id }),
+    onSuccess: () => invalidate(),
+    onError: (e) =>
+      onError(e instanceof Error ? e.message : "カテゴリの削除に失敗しました。"),
+  });
+
+  // Valid parents: everything except this category and its descendants.
+  const descendants = categoryDescendantIdSet(categories, c.id);
+  const parentOptions = flattenCategoryTree(categories).filter(
+    (o) => o.id !== c.id && !descendants.has(o.id),
+  );
+  const inputCls = "rounded-lg px-2 py-1.5 text-sm";
+  const inputStyle = {
+    background: "var(--surface)",
+    border: "1px solid var(--border)",
+  };
+
+  return (
+    <li>
+      <div
+        className="rounded-lg p-2"
+        style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          {renaming ? (
+            <>
+              <label htmlFor={`cat-rename-${c.id}`} className="sr-only">
+                カテゴリ名
+              </label>
+              <input
+                id={`cat-rename-${c.id}`}
+                {...FIELDS.updateCategory.name}
+                className={`${inputCls} min-w-32 flex-1`}
+                style={inputStyle}
+                value={renameText}
+                onChange={(e) => setRenameText(e.target.value)}
+              />
+              <button
+                type="button"
+                aria-label={`「${c.name}」の名前を保存`}
+                className="rounded-lg px-3 py-1.5 text-sm font-bold text-white"
+                style={{ background: "var(--accent)" }}
+                disabled={!renameText.trim() || updateMut.isPending}
+                onClick={() => updateMut.mutate({ name: renameText.trim() })}
+              >
+                保存
+              </button>
+              <button
+                type="button"
+                aria-label="名前の変更をやめる"
+                className="rounded-lg px-3 py-1.5 text-sm"
+                style={{ border: "1px solid var(--border)" }}
+                onClick={() => {
+                  setRenameText(c.name);
+                  setRenaming(false);
+                }}
+              >
+                やめる
+              </button>
+            </>
+          ) : (
+            <>
+              <span className="min-w-0 flex-1 break-all text-sm font-semibold">
+                {c.name}
+                <span
+                  className="ml-2 text-xs font-normal"
+                  style={{ color: "var(--dim)" }}
+                >
+                  {c.profile_count}件
+                </span>
+              </span>
+              <button
+                type="button"
+                aria-label={`「${c.name}」に子カテゴリを追加`}
+                className="rounded-lg px-2.5 py-1.5 text-sm"
+                style={{ border: "1px solid var(--border)" }}
+                onClick={() => setAddingChild((v) => !v)}
+              >
+                子を追加
+              </button>
+              <button
+                type="button"
+                aria-label={`「${c.name}」の名前を変更`}
+                className="rounded-lg px-2.5 py-1.5 text-sm"
+                style={{ border: "1px solid var(--border)" }}
+                onClick={() => {
+                  setRenameText(c.name);
+                  setRenaming(true);
+                }}
+              >
+                名前を変更
+              </button>
+              <button
+                type="button"
+                aria-label={`「${c.name}」を削除`}
+                className="rounded-lg px-2.5 py-1.5 text-sm font-semibold"
+                style={{ border: "1px solid var(--accent)", color: "var(--accent)" }}
+                onClick={() => setConfirmingDelete(true)}
+              >
+                削除
+              </button>
+            </>
+          )}
+        </div>
+        {!renaming && (
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <label
+              htmlFor={`cat-parent-${c.id}`}
+              className="text-xs"
+              style={{ color: "var(--dim)" }}
+            >
+              親カテゴリ
+            </label>
+            <select
+              id={`cat-parent-${c.id}`}
+              className={`${inputCls} max-w-full flex-1`}
+              style={inputStyle}
+              value={c.parent_id ?? ""}
+              disabled={updateMut.isPending}
+              onChange={(e) =>
+                updateMut.mutate({
+                  parent_id: e.target.value === "" ? null : e.target.value,
+                })
+              }
+            >
+              <option value="">（最上位）</option>
+              {parentOptions.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+        {addingChild && (
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <label htmlFor={`cat-child-${c.id}`} className="sr-only">
+              子カテゴリ名
+            </label>
+            <input
+              id={`cat-child-${c.id}`}
+              {...FIELDS.createCategory.name}
+              className={`${inputCls} min-w-32 flex-1`}
+              style={inputStyle}
+              placeholder="子カテゴリ名"
+              value={childName}
+              onChange={(e) => setChildName(e.target.value)}
+            />
+            <button
+              type="button"
+              aria-label={`「${c.name}」に子カテゴリを作成`}
+              className="rounded-lg px-3 py-1.5 text-sm font-bold text-white"
+              style={{ background: "var(--accent)" }}
+              disabled={!childName.trim() || createMut.isPending}
+              onClick={() => createMut.mutate()}
+            >
+              作成
+            </button>
+          </div>
+        )}
+        {confirmingDelete && (
+          <div
+            className="mt-2 rounded-lg p-2 text-sm"
+            style={{ background: "var(--surface-alt)" }}
+            role="alert"
+          >
+            <p>
+              「{c.name}」を削除します。子カテゴリは
+              {c.parent_id
+                ? "このカテゴリの親へ付け替わります"
+                : "最上位へ付け替わります"}
+              。このカテゴリが付いたプロファイルからは外れます。
+            </p>
+            <div className="mt-2 flex gap-2">
+              <button
+                type="button"
+                aria-label={`「${c.name}」の削除を確定`}
+                className="rounded-lg px-3 py-1.5 text-sm font-bold text-white"
+                style={{ background: "var(--accent)" }}
+                disabled={deleteMut.isPending}
+                onClick={() => deleteMut.mutate()}
+              >
+                削除する
+              </button>
+              <button
+                type="button"
+                aria-label="削除をやめる"
+                className="rounded-lg px-3 py-1.5 text-sm"
+                style={{ border: "1px solid var(--border)" }}
+                onClick={() => setConfirmingDelete(false)}
+              >
+                やめる
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+      {node.children.length > 0 && (
+        <ul className="mt-2 ml-4 space-y-2">
+          {node.children.map((child) => (
+            <CategoryManagerRow
+              key={child.category.id}
+              node={child}
+              categories={categories}
+              depth={depth + 1}
+              onError={onError}
+            />
+          ))}
+        </ul>
+      )}
+    </li>
+  );
+}
+
+// Category management panel (create / rename / reparent / delete),
+// shown from the list screen.
+function CategoryManager() {
+  const queryClient = useQueryClient();
+  const categoriesQuery = useQuery({
+    queryKey: ["categories"],
+    queryFn: () => api.listCategories({}),
+  });
+  const categories = categoriesQuery.data?.categories ?? [];
+  const tree = useMemo(() => buildCategoryTree(categories), [categories]);
+  const [newName, setNewName] = useState("");
+  const [error, setError] = useState("");
+  const createMut = useMutation({
+    mutationFn: async () =>
+      await api.createCategory({ name: newName.trim(), parent_id: null }),
+    onSuccess: () => {
+      setNewName("");
+      setError("");
+      void queryClient.invalidateQueries({ queryKey: ["categories"] });
+    },
+    onError: (e) =>
+      setError(e instanceof Error ? e.message : "カテゴリの作成に失敗しました。"),
+  });
+
+  return (
+    <section
+      aria-label="カテゴリ管理"
+      className="mt-3 rounded-2xl p-3"
+      style={{ background: "var(--surface)", border: "1.5px solid var(--border)" }}
+    >
+      <h2 className="font-display text-base font-bold">カテゴリ管理</h2>
+      <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
+        カテゴリは階層（親子）を持てます。削除すると、子カテゴリは削除したカテゴリの親へ付け替わります。
+      </p>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <label htmlFor="cat-new-root" className="sr-only">
+          新しいカテゴリ名
+        </label>
+        <input
+          id="cat-new-root"
+          {...FIELDS.createCategory.name}
+          className="min-w-40 flex-1 rounded-lg px-3 py-2 text-sm"
+          style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
+          placeholder="新しいカテゴリ名（最上位）"
+          value={newName}
+          onChange={(e) => setNewName(e.target.value)}
+        />
+        <button
+          type="button"
+          aria-label="カテゴリを作成"
+          className="rounded-lg px-4 py-2 text-sm font-bold text-white"
+          style={{ background: "var(--accent)" }}
+          disabled={!newName.trim() || createMut.isPending}
+          onClick={() => createMut.mutate()}
+        >
+          カテゴリを作成
+        </button>
+      </div>
+      {error && (
+        <p className="mt-2 text-sm" style={{ color: "var(--accent)" }} role="alert">
+          {error}
+        </p>
+      )}
+      {categoriesQuery.isPending && (
+        <p className="mt-3 text-sm" style={{ color: "var(--dim)" }}>
+          読み込み中…
+        </p>
+      )}
+      {categoriesQuery.data && categories.length === 0 && (
+        <p className="mt-3 text-sm" style={{ color: "var(--dim)" }}>
+          カテゴリはまだありません。上の欄から作成できます。
+        </p>
+      )}
+      {tree.length > 0 && (
+        <ul className="mt-3 space-y-2">
+          {tree.map((n) => (
+            <CategoryManagerRow
+              key={n.category.id}
+              node={n}
+              categories={categories}
+              depth={0}
+              onError={setError}
+            />
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+// The detail screen's category assignment editor: checkbox tree +
+// its own save (independent of the profile edit form's save).
+function ProfileCategoryEditor({ profile }: { profile: Profile }) {
+  const queryClient = useQueryClient();
+  const categoriesQuery = useQuery({
+    queryKey: ["categories"],
+    queryFn: () => api.listCategories({}),
+  });
+  const categories = categoriesQuery.data?.categories ?? [];
+  const [selected, setSelected] = useState<string[]>(profile.category_ids);
+  const [baseline, setBaseline] = useState<string[]>(profile.category_ids);
+  const [msg, setMsg] = useState("");
+  const [error, setError] = useState("");
+  // A different profile opened in this view starts from its own
+  // assignments (the editor's local selection is per-profile input).
+  const loadedIdRef = useRef(profile.id);
+  useEffect(() => {
+    if (loadedIdRef.current === profile.id) return;
+    loadedIdRef.current = profile.id;
+    setSelected(profile.category_ids);
+    setBaseline(profile.category_ids);
+    setMsg("");
+    setError("");
+  }, [profile.id, profile.category_ids]);
+
+  const dirty =
+    [...selected].sort().join(",") !== [...baseline].sort().join(",");
+  const saveMut = useMutation({
+    mutationFn: async () =>
+      await api.setProfileCategories({
+        profile_id: profile.id,
+        category_ids: selected,
+      }),
+    onSuccess: (r) => {
+      setSelected(r.category_ids);
+      setBaseline(r.category_ids);
+      setMsg("カテゴリを保存しました。");
+      setError("");
+      void queryClient.invalidateQueries({ queryKey: ["profiles"] });
+      void queryClient.invalidateQueries({ queryKey: ["profile", profile.id] });
+      void queryClient.invalidateQueries({ queryKey: ["categories"] });
+    },
+    onError: (e) => {
+      setMsg("");
+      setError(e instanceof Error ? e.message : "カテゴリの保存に失敗しました。");
+    },
+  });
+
+  return (
+    <section aria-label="カテゴリ" className="mt-8">
+      <h3 className="font-display text-lg font-bold">カテゴリ</h3>
+      {profile.categories.length > 0 ? (
+        <div className="mt-2">
+          <CategoryChips paths={profile.categories} />
+        </div>
+      ) : (
+        <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>
+          カテゴリは付いていません。
+        </p>
+      )}
+      <div className="mt-3">
+        {categoriesQuery.isPending ? (
+          <p className="text-sm" style={{ color: "var(--dim)" }}>
+            読み込み中…
+          </p>
+        ) : (
+          <CategoryTreeCheckboxes
+            categories={categories}
+            selected={selected}
+            onChange={(ids) => {
+              setSelected(ids);
+              setMsg("");
+            }}
+          />
+        )}
+      </div>
+      <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
+        子カテゴリを選ぶと、その祖先は選べません（祖先除外）。カテゴリ自体の追加・名前変更・削除は、一覧画面の「カテゴリ管理」から行えます。
+      </p>
+      <div className="mt-2 flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          aria-label="カテゴリを保存"
+          className="rounded-lg px-4 py-2 text-sm font-bold text-white"
+          style={{ background: "var(--accent)" }}
+          disabled={!dirty || saveMut.isPending}
+          onClick={() => saveMut.mutate()}
+        >
+          {saveMut.isPending ? "保存中…" : "カテゴリを保存"}
+        </button>
+        {msg && (
+          <span className="text-sm" style={{ color: "var(--teal)" }} role="status">
+            {msg}
+          </span>
+        )}
+      </div>
+      {error && (
+        <p className="mt-1 text-sm" style={{ color: "var(--accent)" }} role="alert">
+          {error}
+        </p>
+      )}
+    </section>
+  );
+}
+
 // The list screen's display mode and sort order persist server-side
 // (ui_settings via getUiSettings/setUiSetting) so a reload restores the
 // last-used view. localStorage cannot be used for this: the artifact
@@ -2897,14 +3541,30 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
     setModeState(v);
     savePrefMut.mutate({ key: "list_mode", value: v });
   };
+  // Category filter: the selected category plus all its descendants
+  // (the server expands the set). "" = no filter.
+  const [categoryFilter, setCategoryFilter] = useState("");
+  const [showCategoryManager, setShowCategoryManager] = useState(false);
+  const categoriesQuery = useQuery({
+    queryKey: ["categories"],
+    queryFn: () => api.listCategories({}),
+  });
+  const categoryOptions = useMemo(
+    () => flattenCategoryTree(categoriesQuery.data?.categories ?? []),
+    [categoriesQuery.data],
+  );
   const [focusId, setFocusId] = useState<string | null>(null);
   // CR-11: travel direction of the last focus move, driving the
   // slide+fade animation direction in the focus carousel.
   const [focusDir, setFocusDir] = useState<"next" | "prev">("next");
 
   const list = useQuery({
-    queryKey: ["profiles", sort],
-    queryFn: () => api.listProfiles({ sort }),
+    queryKey: ["profiles", sort, categoryFilter],
+    queryFn: () =>
+      api.listProfiles({
+        sort,
+        ...(categoryFilter ? { category_id: categoryFilter } : {}),
+      }),
   });
 
   // CR-15: recent generation requests are fetched including failed ones
@@ -3069,6 +3729,25 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
             <option value="created">作成順</option>
           </select>
         </div>
+        <div>
+          <label htmlFor="category-filter" className="sr-only">
+            カテゴリで絞り込み
+          </label>
+          <select
+            id="category-filter"
+            className="max-w-56 rounded-lg px-2 py-2 text-sm"
+            style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
+            value={categoryFilter}
+            onChange={(e) => setCategoryFilter(e.target.value)}
+          >
+            <option value="">全カテゴリ</option>
+            {categoryOptions.map((o) => (
+              <option key={o.id} value={o.id}>
+                {o.label}
+              </option>
+            ))}
+          </select>
+        </div>
         <button
           type="button"
           aria-label="新しいアバターを作成"
@@ -3142,6 +3821,20 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
         </button>
         <button
           type="button"
+          aria-label="カテゴリ管理を開く"
+          aria-expanded={showCategoryManager}
+          className="rounded-lg px-3 py-1.5 text-sm font-semibold"
+          style={
+            showCategoryManager
+              ? { background: "var(--accent)", color: "var(--accent-ink)", border: "1px solid var(--accent)" }
+              : { border: "1px solid var(--border)" }
+          }
+          onClick={() => setShowCategoryManager((v) => !v)}
+        >
+          カテゴリ管理
+        </button>
+        <button
+          type="button"
           aria-label="プロファイルJSONを読み込む"
           className="rounded-lg px-3 py-1.5 text-sm font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98]"
           style={{ border: "1.5px solid var(--border)", background: "var(--surface-alt)" }}
@@ -3183,15 +3876,22 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
       )}
       {phrase && <PhraseBox phrase={phrase} />}
 
+      {showCategoryManager && <CategoryManager />}
+
       {list.isPending && <p className="mt-6 text-sm">読み込み中…</p>}
       {list.error && (
         <p className="mt-6 text-sm" style={{ color: "var(--accent)" }}>
           読み込みに失敗しました。再度お試しください。
         </p>
       )}
-      {list.data && list.data.profiles.length === 0 && (
+      {list.data && list.data.profiles.length === 0 && !categoryFilter && (
         <p className="mt-6 text-sm" style={{ color: "var(--dim)" }}>
           プロファイルがまだありません。「＋ 作成」から作れます。
+        </p>
+      )}
+      {list.data && categoryFilter && profiles.length === 0 && (
+        <p className="mt-6 text-sm" style={{ color: "var(--dim)" }}>
+          選択したカテゴリ（子カテゴリを含む）に属するプロファイルがありません。カテゴリの絞り込みを解除するか、詳細画面でプロファイルにカテゴリを付けてください。
         </p>
       )}
 
@@ -3496,6 +4196,13 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
   });
   const [syncOverride, setSyncOverride] = useState<boolean | null>(null);
   const syncChecked = syncOverride ?? charaStatus.data?.available ?? false;
+  // Category assignment for the new profile (local ids; the server
+  // applies ancestor exclusion on save).
+  const categoriesQuery = useQuery({
+    queryKey: ["categories"],
+    queryFn: () => api.listCategories({}),
+  });
+  const [categoryIds, setCategoryIds] = useState<string[]>([]);
 
   // CR-10: live theme-color acquisition while creating. When a base
   // image is chosen (upload preview or a readable URL), its dominant
@@ -3584,7 +4291,7 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
         video: form.bgVideoUrls.some((l) => l.trim()) ? "pending" : "none",
         status: "preparing",
       };
-      const created = await api.createProfile({ name: form.name.trim(), data, favorite: form.favorite, sync_to_chara_chat: syncChecked });
+      const created = await api.createProfile({ name: form.name.trim(), data, favorite: form.favorite, sync_to_chara_chat: syncChecked, category_ids: categoryIds });
       const id = created.id;
       if (effectiveImageMode === "upload" && pendingUpload) {
         await api.uploadImage({
@@ -3785,6 +4492,25 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
         <ProfileFormFields form={form} setForm={setForm} showOptional={showOptional} onToggleOptional={() => setShowOptional(!showOptional)} elementsCollapsed={imageMode !== "elements"} hasImage={imageMode === "upload" || imageMode === "url"} />
         {nameError && <p className="text-sm" style={{ color: "var(--accent)" }}>{nameError}</p>}
 
+        {/* Category assignment (optional; manageable later from the
+            detail screen, categories themselves from the list's
+            カテゴリ管理）. */}
+        <fieldset className="space-y-2 rounded-xl p-3" style={{ border: "1px solid var(--border)", background: "var(--surface)" }}>
+          <legend className="font-display px-1 text-base font-bold">カテゴリ（任意）</legend>
+          {categoriesQuery.isPending ? (
+            <p className="text-sm" style={{ color: "var(--dim)" }}>読み込み中…</p>
+          ) : (
+            <CategoryTreeCheckboxes
+              categories={categoriesQuery.data?.categories ?? []}
+              selected={categoryIds}
+              onChange={setCategoryIds}
+            />
+          )}
+          <p className="text-xs" style={{ color: "var(--dim)" }}>
+            子カテゴリを選ぶと、その祖先は選べません（祖先除外）。
+          </p>
+        </fieldset>
+
 
         {/* Confirmation summary */}
         <section aria-label="確認" className="space-y-2 rounded-xl p-4 text-sm" style={{ background: "var(--surface)", border: "1px solid var(--border)" }}>
@@ -3943,6 +4669,9 @@ function DetailView({
           data,
           favorite: form.favorite,
           sync_to_chara_chat: syncChecked,
+          // The copy keeps the original's category assignments, like
+          // the server-side duplicateProfile.
+          category_ids: profile.category_ids,
         });
         // R-4: createProfile defers the chara_chat_sync queueing to
         // the caller (it returns null now) — queue it here so a
@@ -5094,6 +5823,9 @@ function DetailView({
           <PhraseBox phrase={phrase.text} kind={phrase.kind} />
         </div>
       )}
+
+      {/* Categories: assignment editor with its own save. */}
+      <ProfileCategoryEditor profile={profile} />
 
       {/* Trial conversation */}
       <section aria-label="試し会話プレビュー" className="mt-8">
