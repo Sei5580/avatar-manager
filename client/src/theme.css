@@ -31,6 +31,7 @@
   --dim: #7a6a64;
   --border: #e9ddd8;
   --accent: #b3232a;
+  --on-accent: #ffffff;
   --accent-ink: #ffffff;
   --gold: #d9930d;
   --teal: #0e7c6b;
@@ -51,6 +52,7 @@
     --dim: #b3a099;
     --border: #40322d;
     --accent: #e05257;
+    --on-accent: #2a0a0b;
     --accent-ink: #ffffff;
     --gold: #e8a812;
     --teal: #2fbfa5;

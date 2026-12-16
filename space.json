@@ -2,7 +2,7 @@
   "entry": "client/dist/index.html",
   "managedCronJobs": [],
   "name": "アバター総合管理",
-  "platformVersion": 31,
+  "platformVersion": 33,
   "runtime": "typescript",
   "slug": "abatazong-he-guan-li"
 }
