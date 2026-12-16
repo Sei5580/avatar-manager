@@ -339,7 +339,6 @@ type FormState = {
   portrayalFocus: string;
   callUserAs: string;
   speechStyle: string;
-  speechInferred: boolean;
   // CR-06 structured speech fields + per-field source (auto/manual).
   speechFirstPerson: string;
   speechSecondPerson: string;
@@ -353,15 +352,12 @@ type FormState = {
   // CR-10: テーマカラー（値＋出自 auto/manual/default）。
   themeColor: string;
   themeColorSource: ThemeColorSource;
-  voiceKind: string;
-  voiceSpeed: string;
   avatarMemory: string;
   // F-3: the avatar_memory revision as loaded with the profile. It is
   // sent back unchanged with the save; if a generation write-back
   // advanced the stored revision in the meantime, the server keeps
   // the newer stored memory instead of this form's stale text.
   avatarMemoryRevision: number;
-  useSharedInfo: boolean;
   imageBaseType: "image" | "elements" | "none";
   imageRef: string;
   elements: Elements;
@@ -399,7 +395,6 @@ function emptyForm(): FormState {
     portrayalFocus: "",
     callUserAs: "",
     speechStyle: "",
-    speechInferred: false,
     speechFirstPerson: "",
     speechSecondPerson: "",
     speechCatchphrase: "",
@@ -412,16 +407,13 @@ function emptyForm(): FormState {
       memo: null,
       style: null,
     },
-    tuning: { politeness: 3, brightness: 3, length: 3, emoji: 3, free_note: "" },
+    tuning: { free_note: "" },
     flavorLevel: 3,
     flavorTraits: [],
     themeColor: DEFAULT_THEME_COLOR,
     themeColorSource: "default",
-    voiceKind: "",
-    voiceSpeed: "",
     avatarMemory: "",
     avatarMemoryRevision: 0,
-    useSharedInfo: true,
     imageBaseType: "none",
     imageRef: "",
     elements: emptyElements(),
@@ -442,13 +434,12 @@ function formFromProfile(p: Profile): FormState {
     portrayalFocus: p.background.portrayal_focus ?? "",
     callUserAs: p.call_user_as ?? "",
     speechStyle: p.speech.style ?? "",
-    speechInferred: p.speech.inferred,
     speechFirstPerson: p.speech.structured.first_person ?? "",
     speechSecondPerson: p.speech.structured.second_person ?? "",
     speechCatchphrase: p.speech.structured.catchphrase ?? "",
     speechMemo: p.speech.structured.memo ?? "",
     speechSources: { ...p.speech.sources },
-    tuning: { ...p.speech.tuning },
+    tuning: { free_note: p.speech.tuning.free_note ?? "" },
     flavorLevel: p.flavor?.level ?? 3,
     flavorTraits: (p.flavor?.traits ?? []).map((t) => ({
       ...t,
@@ -462,12 +453,9 @@ function formFromProfile(p: Profile): FormState {
       ? (p.theme_color as string).toLowerCase()
       : DEFAULT_THEME_COLOR,
     themeColorSource: p.theme_color_source ?? "default",
-    voiceKind: p.voice.kind ?? "",
-    voiceSpeed: p.voice.speed ?? "",
     avatarMemory: p.avatar_memory,
     // F-3: hold the revision exactly as loaded (see FormState).
     avatarMemoryRevision: p.avatar_memory_revision ?? 0,
-    useSharedInfo: p.switch_settings.use_shared_info,
     imageBaseType: p.image_base.type,
     imageRef: p.image_base.image_ref ?? "",
     elements: { ...emptyElements(), ...p.image_base.elements },
@@ -531,7 +519,6 @@ function formToData(f: FormState, existing?: Profile) {
     call_user_as: f.callUserAs.trim() ? f.callUserAs.trim() : null,
     speech: {
       style: f.speechStyle.trim() ? f.speechStyle.trim() : null,
-      inferred: f.speechInferred,
       tuning: f.tuning,
       structured: {
         first_person: f.speechFirstPerson.trim() ? f.speechFirstPerson.trim() : null,
@@ -595,15 +582,9 @@ function formToData(f: FormState, existing?: Profile) {
     theme_color_source: isValidThemeColor(f.themeColor.trim())
       ? f.themeColorSource
       : ("default" as const),
-    voice: {
-      reserved: true as const,
-      kind: f.voiceKind.trim() ? f.voiceKind.trim() : null,
-      speed: f.voiceSpeed.trim() ? f.voiceSpeed.trim() : null,
-    },
     avatar_memory: f.avatarMemory,
     switch_settings: {
       pass_conversation_summary: false as const,
-      use_shared_info: f.useSharedInfo,
     },
     origin: existing?.origin ?? { type: "app" as const, chat_link: null },
     candidate_id: existing?.candidate_id ?? null,
@@ -1304,46 +1285,6 @@ function SpeechSourceBadge({
   );
 }
 
-function TuningSlider({
-  label,
-  value,
-  onChange,
-  lowLabel,
-  highLabel,
-}: {
-  label: string;
-  value: number;
-  onChange: (v: number) => void;
-  lowLabel: string;
-  highLabel: string;
-}) {
-  return (
-    <div>
-      <label className="flex items-center justify-between text-sm font-semibold">
-        <span>{label}</span>
-        <span aria-hidden="true">
-          {"●".repeat(value)}
-          {"○".repeat(5 - value)} {value}/5
-        </span>
-      </label>
-      <input
-        type="range"
-        min={1}
-        max={5}
-        step={1}
-        value={value}
-        aria-label={`${label}（5段階）`}
-        className="w-full"
-        onChange={(e) => onChange(Number(e.target.value))}
-      />
-      <div className="flex justify-between text-xs" style={{ color: "var(--dim)" }}>
-        <span>{lowLabel}</span>
-        <span>{highLabel}</span>
-      </div>
-    </div>
-  );
-}
-
 // CR-12: badge shown on a trait whose examples will be auto-generated:
 // 「例文を自動作成」 is on but no example line is stored yet. Saving the
 // profile queues a flavor_examples request; the badge clears once the
@@ -2013,7 +1954,7 @@ function ProfileFormFields({
       {/* オプション切替 */}
       <div>
         <button type="button" aria-label={effectiveShowOptional ? "オプションを隠す" : "オプションを表示"} aria-expanded={effectiveShowOptional} className="w-full rounded-lg px-4 py-2.5 text-sm font-bold" style={{ border: "1px solid var(--border)", background: "var(--surface-alt)" }} onClick={toggleOptional}>
-          {effectiveShowOptional ? "オプションを隠す ▲" : "オプションを表示 ▼（呼び方・話し方・微調整・音声など）"}
+          {effectiveShowOptional ? "オプションを隠す ▲" : "オプションを表示 ▼（呼び方・話し方・微調整など）"}
         </button>
         <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>オプションは既定では非表示です。必須だけでも保存できます。</p>
       </div>
@@ -2080,33 +2021,10 @@ function ProfileFormFields({
               <textarea id="f-speech" className={inputCls} style={inputStyle} rows={3} value={form.speechStyle} placeholder="口調全体の説明文。空なら未設定" onChange={(e) => set({ speechStyle: e.target.value, speechSources: { ...form.speechSources, style: e.target.value.trim() ? "manual" : null } })} />
               {!form.speechStyle.trim() && <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>現在: 未設定</p>}
             </div>
-            <label className="flex min-h-9 items-center gap-2 text-sm">
-              <input type="checkbox" className="h-5 w-5" checked={form.speechInferred} onChange={(e) => set({ speechInferred: e.target.checked })} />
-              この話し方は推定（バックグラウンドからの推定として「推定」と表示する）
-            </label>
-            <div className="grid gap-4 sm:grid-cols-2">
-              <TuningSlider label="口調の丁寧さ" value={form.tuning.politeness} lowLabel="くだけた" highLabel="とても丁寧" onChange={(v) => set({ tuning: { ...form.tuning, politeness: v } })} />
-              <TuningSlider label="明るさ・テンション" value={form.tuning.brightness} lowLabel="落ち着いた" highLabel="ハイテンション" onChange={(v) => set({ tuning: { ...form.tuning, brightness: v } })} />
-              <TuningSlider label="応答の長さ" value={form.tuning.length} lowLabel="短く" highLabel="長く詳しく" onChange={(v) => set({ tuning: { ...form.tuning, length: v } })} />
-              <TuningSlider label="絵文字の量" value={form.tuning.emoji} lowLabel="使わない" highLabel="多め" onChange={(v) => set({ tuning: { ...form.tuning, emoji: v } })} />
-            </div>
             <div>
-              <label htmlFor="f-freenote" className="text-sm font-semibold">微調整の追加指示（自由入力）</label>
-              <input id="f-freenote" className={inputCls} style={inputStyle} value={form.tuning.free_note} maxLength={1000} onChange={(e) => set({ tuning: { ...form.tuning, free_note: e.target.value } })} />
-            </div>
-          </fieldset>
-
-          <fieldset className="space-y-3">
-            <legend className="font-display text-base font-bold">オプション: 音声設定（将来の音声会話用・今は保存のみ）</legend>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div>
-                <label htmlFor="f-voice-kind" className="text-sm font-semibold">声の種類</label>
-                <input id="f-voice-kind" className={inputCls} style={inputStyle} value={form.voiceKind} placeholder="未設定" onChange={(e) => set({ voiceKind: e.target.value })} />
-              </div>
-              <div>
-                <label htmlFor="f-voice-speed" className="text-sm font-semibold">話速</label>
-                <input id="f-voice-speed" className={inputCls} style={inputStyle} value={form.voiceSpeed} placeholder="未設定（例: 1.0）" onChange={(e) => set({ voiceSpeed: e.target.value })} />
-              </div>
+              <label htmlFor="f-freenote" className="text-sm font-semibold">追加指示（微調整）</label>
+              <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>ここに書いた指示は、アバターの応答に常駐の指示として効きます。挨拶文や口調の生成でもこの指示に従います。空なら追加の指示はありません。</p>
+              <input id="f-freenote" className={inputCls} style={inputStyle} value={form.tuning.free_note} maxLength={1000} placeholder="例: 敬語は使わず「〜だ」という言い方で" onChange={(e) => set({ tuning: { ...form.tuning, free_note: e.target.value } })} />
             </div>
           </fieldset>
 
@@ -2116,10 +2034,6 @@ function ProfileFormFields({
               <label htmlFor="f-memory" className="text-sm font-semibold">アバター固有の記憶（このアバターのときだけ読み込まれます）</label>
               <textarea id="f-memory" className={inputCls} style={inputStyle} rows={3} value={form.avatarMemory} onChange={(e) => set({ avatarMemory: e.target.value })} />
             </div>
-            <label className="flex min-h-9 items-center gap-2 text-sm">
-              <input type="checkbox" className="h-5 w-5" checked={form.useSharedInfo} onChange={(e) => set({ useSharedInfo: e.target.checked })} />
-              共有情報（呼び方の既定値・好み・PC構成など）を使う
-            </label>
             <p className="text-xs" style={{ color: "var(--dim)" }}>会話履歴は切り替えたアバターに一切渡しません（固定仕様のため設定項目はありません）。</p>
           </fieldset>
         </div>
@@ -4749,8 +4663,6 @@ function DetailView({
         f.themeColorSource !== profile.theme_color_source
       )
         allowClear.push("theme_color");
-      if (profile.voice.kind && !f.voiceKind.trim()) allowClear.push("voice_kind");
-      if (profile.voice.speed && !f.voiceSpeed.trim()) allowClear.push("voice_speed");
       for (const { key } of ELEMENT_DEFS) {
         if (profile.image_base.elements[key] && !f.elements[key])
           allowClear.push(`elements:${key}`);
@@ -5190,7 +5102,7 @@ function DetailView({
                         effective_frequency: effectiveFlavorFrequency(t, profile.flavor?.level ?? 3),
                       })),
                       links: profile.background.links,
-                      note: "挨拶文（greeting）を再作成してください。短い自己紹介・挨拶を生成し、結果は {greeting: string} で返してください。口調の構造化欄のうち手動指定（speech_sources が manual）の欄は変更せず、未設定・自動の欄は背景から推定して result の speech に含めて返してください。user_relationship（私の扱い）が指定されている場合は、その関係性に倣った接し方で挨拶文を作ってください。フレーバー項目を推定できる場合は result の flavor_traits に含めて返してください（手動指定の項目は変更しないでください）。各フレーバー項目は effective_frequency（実効頻度）に従ってください（0の項目は出さない）。",
+                      note: "挨拶文（greeting）を再作成してください。短い自己紹介・挨拶を生成し、結果は {greeting: string} で返してください。口調の構造化欄のうち手動指定（speech_sources が manual）の欄は変更せず、未設定・自動の欄は背景から推定して result の speech に含めて返してください。user_relationship（私の扱い）が指定されている場合は、その関係性に倣った接し方で挨拶文を作ってください。speech.tuning.free_note はユーザーの追加指示（微調整）です。空でなければ、挨拶文・口調の生成ではこの指示に従ってください。フレーバー項目を推定できる場合は result の flavor_traits に含めて返してください（手動指定の項目は変更しないでください）。各フレーバー項目は effective_frequency（実効頻度）に従ってください（0の項目は出さない）。",
                     }),
                   );
                 }}

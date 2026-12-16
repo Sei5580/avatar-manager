@@ -2,7 +2,7 @@ import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 // One row per avatar profile. Queryable fields are columns; the full
 // avatar-profile v1.0 payload (background, images, image_base, speech,
-// voice, switch_settings, origin) lives in `data` as JSON.
+// switch_settings, origin) lives in `data` as JSON.
 export const profiles = sqliteTable("profiles", {
   id: text("id").primaryKey(),
   name: text("name").notNull(),
