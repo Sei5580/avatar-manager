@@ -4155,7 +4155,7 @@ function charaSyncProcedure(
 ): string {
   const handshake =
     target.method === "handshake"
-      ? `(0) 連携先アプリ（スペース slug: ${target.slug}）の ${CHARA_RECEIVER_HANDSHAKE_ACTION} を呼び、応答の protocol が "${CHARA_RECEIVER_PROTOCOL}" で protocol_version が ${CHARA_RECEIVER_PROTOCOL_VERSION} であることを確認する。違う場合は反映を中止し、手順(4)で status: failed としてその旨を理由に書き戻すこと。push 先は応答の push_action が示すアクション名を使う。`
+      ? `(0) 連携先アプリ（スペース slug: ${target.slug}）の ${CHARA_RECEIVER_HANDSHAKE_ACTION} を呼び、応答の protocol が "${CHARA_RECEIVER_PROTOCOL}" で protocol_version が ${CHARA_RECEIVER_PROTOCOL_VERSION} であることを確認する。違う場合は反映を中止し、手順(4)で status: failed としてその旨を理由に書き戻すこと。応答に link_enabled: false が含まれる場合は、連携先で連携が無効になっているため反映を中止し、手順(4)で status: failed とし、理由に『連携先アプリでアバター管理との連携が無効になっています』と明記して書き戻すこと。link_enabled が含まれない応答は従来どおり有効として扱うこと。push 先は応答の push_action が示すアクション名を使う。`
       : `(0) 連携先は自己紹介アクションを持たない旧方式のため、push 先は importCharactersBulk を使う。`;
   return [
     handshake,

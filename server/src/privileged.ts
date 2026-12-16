@@ -14,8 +14,14 @@
 //   fallback (older receivers without the self-introduction): an app
 //     that publishes all of the import interface actions
 //     (importCharactersBulk / getImportStates / getImportStatus).
-// Neither judgment uses a slug or app id. The sandboxed action worker
-// cannot read the host filesystem, so the scan lives here; actions
+// Neither judgment uses a slug or app id. A candidate's defined
+// actions are collected from EVERY .ts file under its server/src
+// (recursively, subfolders included; node_modules / dist / .generated
+// and .d.ts files excluded, capped at 300 files read), because a
+// receiver may split its action definitions across files (e.g.
+// actions-import.ts) instead of keeping them all in actions.ts. The
+// sandboxed action worker cannot read the host filesystem, so the
+// scan lives here; actions
 // reach it through ctx.executePrivileged and fall back to "not
 // available" on any error, so a failed scan never breaks saving or
 // any other feature.
@@ -198,7 +204,7 @@ async function readBlobObject(
   return null;
 }
 
-// Action names a space's server entry defines, extracted from its
+// Action names a space's server sources define, extracted from its
 // `name: defineAction(...)` entries. Presence in the source is the
 // functional signature the discovery matches on.
 function extractDefinedActions(source: string): Set<string> {
@@ -209,6 +215,71 @@ function extractDefinedActions(source: string): Set<string> {
     const name = m[1];
     if (name) defined.add(name);
   }
+  return defined;
+}
+
+// Directories never descended into while scanning a candidate's
+// server/src: dependency trees and build output cannot hold the
+// app's own action definitions.
+const SKIPPED_SCAN_DIRS = new Set(["node_modules", "dist", ".generated"]);
+// Safety cap on files read per candidate, so a huge source tree
+// cannot make the scan unbounded.
+const MAX_SCAN_FILES = 300;
+
+// Every action name defined anywhere under a candidate's server/src:
+// all .ts files recursively (subfolders included), because a receiver
+// may split its action definitions across files (e.g.
+// actions-import.ts) instead of keeping them all in actions.ts.
+// .d.ts files are excluded (declarations, not definitions). Files in
+// a folder are read before descending into its subfolders, so the
+// top-level entry files are seen first if the cap ever bites. Any
+// read error just skips that file/folder — an unreadable candidate
+// simply defines nothing, never an exception. Stops early once the
+// handshake action is found: it outranks the legacy interface, so
+// nothing later in the tree can change the verdict for this
+// candidate.
+async function collectDefinedActions(
+  serverSrcDir: string,
+  handshakeAction: string,
+): Promise<Set<string>> {
+  const defined = new Set<string>();
+  let filesRead = 0;
+  async function walk(dir: string): Promise<void> {
+    if (filesRead >= MAX_SCAN_FILES || defined.has(handshakeAction)) return;
+    let dirents;
+    try {
+      dirents = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    dirents.sort((a, b) => a.name.localeCompare(b.name));
+    for (const d of dirents) {
+      if (filesRead >= MAX_SCAN_FILES || defined.has(handshakeAction))
+        return;
+      if (
+        !d.isFile() ||
+        !d.name.endsWith(".ts") ||
+        d.name.endsWith(".d.ts")
+      ) {
+        continue;
+      }
+      filesRead++;
+      try {
+        const source = await readFile(join(dir, d.name), "utf8");
+        for (const name of extractDefinedActions(source)) defined.add(name);
+      } catch {
+        // Unreadable file: treated as defining nothing.
+      }
+    }
+    for (const d of dirents) {
+      if (filesRead >= MAX_SCAN_FILES || defined.has(handshakeAction))
+        return;
+      if (d.isDirectory() && !SKIPPED_SCAN_DIRS.has(d.name)) {
+        await walk(join(dir, d.name));
+      }
+    }
+  }
+  await walk(serverSrcDir);
   return defined;
 }
 
@@ -248,16 +319,14 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
           continue;
         }
         if (slug === args.self_slug) continue;
-        let source = "";
-        try {
-          source = await readFile(
-            join(dir, "server", "src", "actions.ts"),
-            "utf8",
-          );
-        } catch {
-          continue;
-        }
-        const defined = extractDefinedActions(source);
+        // Definitions may be split across files, so collect from the
+        // candidate's whole server/src tree, not just actions.ts. A
+        // missing/unreadable tree yields an empty set, which matches
+        // neither method and the scan moves on.
+        const defined = await collectDefinedActions(
+          join(dir, "server", "src"),
+          args.handshake_action,
+        );
         // Primary method wins immediately: a self-introduction action
         // marks a current receiver.
         if (defined.has(args.handshake_action)) {
