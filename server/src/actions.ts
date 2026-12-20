@@ -32,6 +32,12 @@ export const ELEMENT_KEYS = [
   "メインカラー",
   "雰囲気・表情",
   "画風",
+  // 自由記述: features that fit no fixed element item (wings, a
+  // scrunchie, …). A formal element key like the others — stored,
+  // preserved on empty, clearable via allow_clear "elements:自由記述",
+  // and carried whole in image_generation payloads. Legacy profiles
+  // parse with "" and change in no other way.
+  "自由記述",
   "背景",
 ] as const;
 
@@ -49,6 +55,7 @@ const elementsSchema = z
     "メインカラー": z.string().max(200).default(""),
     "雰囲気・表情": z.string().max(300).default(""),
     "画風": z.string().max(200).default(""),
+    "自由記述": z.string().max(1000).default(""),
     "背景": z.string().max(200).default("白（固定）"),
   })
   .default({
@@ -64,6 +71,7 @@ const elementsSchema = z
     "メインカラー": "",
     "雰囲気・表情": "",
     "画風": "",
+    "自由記述": "",
     "背景": "白（固定）",
   });
 
@@ -899,6 +907,29 @@ function portrayalMemoryRepairFields(
   };
 }
 
+// CR-32: does this generation request's payload carry the
+// regenerate_from_background marker? updateProfile queues (or
+// refreshes) a trial_conversation request with that marker when a save
+// actually changes background.text (人物設定） to a non-empty value, so
+// the auto-input fields （口調・挨拶文・フレーバー） are re-inferred from
+// the updated text instead of staying stale (the P3 finding). Only a
+// marked trial_conversation write-back uses the replacement rules in
+// applyRegeneratedAutoSpeechFields / applyRegeneratedAutoFlavorTraits;
+// every unmarked write-back keeps the CR-18/CR-20 merge rules exactly.
+function requestHasBackgroundRegen(reqPayload: string): boolean {
+  try {
+    const p = JSON.parse(reqPayload) as unknown;
+    return !!(
+      p &&
+      typeof p === "object" &&
+      !Array.isArray(p) &&
+      (p as Record<string, unknown>).regenerate_from_background === true
+    );
+  } catch {
+    return false;
+  }
+}
+
 // Does this generation request's payload carry the CR-21 addendum-2
 // memory-repair marker? Only those requests' write-backs may replace
 // avatar_memory (and only with a non-empty returned value).
@@ -1170,6 +1201,20 @@ const SPEECH_MERGE_NOTE =
 const FLAVOR_MERGE_NOTE =
   "フレーバーの書き戻しはマージ規則（CR-20）で反映されます：書き戻しに含まれる自動項目は、ラベルが一致する既存の自動項目を土台に更新されます（例文は既存を保持しつつ新しいものを足します。場面・有効/無効・頻度は既存の値を優先し、書き戻し側の値で上書きしません）。ラベルが新しい項目は自動項目として追加されます。書き戻しに含まれなかった既存の自動項目は削除されず、そのまま残ります。manual_flavor_traits に挙がった項目（ユーザーの手動指定）は書き戻しで変更・削除しないでください。フレーバーの量（level）はユーザーのバー設定なので変更しないでください。";
 
+// CR-32: replacement-rule notes for a regenerate_from_background
+// trial_conversation request (queued by updateProfile when
+// background.text actually changed). These REPLACE the CR-20 merge
+// notes in that request's payload: the whole point of the request is
+// that the auto-input fields follow the UPDATED 人物設定 text, so the
+// chat side must re-infer them from scratch instead of merging with
+// the stale auto values. Manual fields stay untouchable, as always.
+const BACKGROUND_REGEN_SPEECH_NOTE =
+  "このリクエストは人物設定テキストの更新に伴う自動入力の再生成です（regenerate_from_background）。口調の書き戻しは通常のマージ規則（CR-20／CR-18）ではなく置換で反映されます：一人称・二人称・呼び方（first_person / second_person / call_user_as）は、自動項目（speech_sources が auto または未設定）であれば今回の推定で上書きされます。口癖（catchphrase）は既存との和集合ではなく、今回の推定の集合で置き換えられます。メモ・口調文（memo / style）は既存の文章との統合ではなく、更新後の人物設定テキストに基づいて新規に書き直して返してください。manual_speech_fields に挙がった欄はユーザーの手動指定なので変更しないでください（サーバー側でも手動欄への反映は行われません）。";
+const BACKGROUND_REGEN_FLAVOR_NOTE =
+  "このリクエストは人物設定テキストの更新に伴う自動入力の再生成です（regenerate_from_background）。フレーバーの書き戻しは通常のマージ規則（CR-20）ではなく置換で反映されます：自動項目は、書き戻しに含まれる項目の集合で置き換えられます（含まれなかった既存の自動項目は削除されます）。更新後の人物設定テキストに合う自動項目の集合全体を返してください。manual_flavor_traits に挙がった項目（ユーザーの手動指定）は書き戻しで変更・削除しないでください。フレーバーの量（level）はユーザーのバー設定なので変更しないでください。";
+const BACKGROUND_REGEN_NOTE =
+  "人物設定テキスト（background / background_text）が更新されたため、自動入力（口調・挨拶文・フレーバー）を更新後の人物設定テキストから作り直してください。更新後の人物設定テキストを主材料に、口調・挨拶文・フレーバーを新規に推定し直し、結果は {greeting, speech: {first_person, second_person, call_user_as, catchphrase, memo, style}, flavor_traits: [{label, examples[], scenes[], enabled}]} の形で返してください。挨拶文（greeting）は新しい口調で作り直してください。manual_speech_fields / manual_flavor_traits に挙がった手動指定は変更しないでください。それ以外の自動項目は今回の推定で置き換わります：一人称・二人称・呼び方は新しい推定を返し、口癖は既存との和集合ではなく新しい集合だけを返してください。memo / style は既存の文章との統合ではなく、更新後の人物設定に基づいて新規に書き直して返してください。フレーバーは既存の自動項目とのマージではなく、更新後の人物設定に合う自動項目の集合全体を返してください（含まれなかった既存の自動項目は削除されます）。user_relationship（私の扱い）・portrayal_focus（演じる姿・状況）・speech.tuning.free_note（追加指示）が指定されている場合は、それらに従ってください。参考リンク（links）がある場合は補助材料として使って構いませんが、人物設定テキストと食い違う場合は人物設定テキストを優先してください。";
+
 // CR-29: two-stage fetch — the STANDARD way every profile's reference
 // material is read (all profiles, no exceptions). Stage 1 is the
 // existing lightweight text fetch; anything it cannot read moves to
@@ -1364,6 +1409,113 @@ function applyAutoFlavorTraits(
         frequency: inc.frequency ?? null,
       });
     }
+  }
+  return { ...data, flavor: { level: flavor.level, traits } };
+}
+
+// CR-32: apply a regenerate_from_background trial write-back's speech
+// fields with REPLACEMENT rules instead of the CR-18/CR-20 merge: the
+// 人物設定 text changed, so the auto-input fields must follow the new
+// text rather than accumulate on top of the stale inference.
+// - first_person / second_person / call_user_as / memo / style: an
+//   auto or unset field takes the new estimate even when it already
+//   holds a value (applyAutoSpeechFields already overwrites auto/unset
+//   fields and never touches manual ones — the merge helper's
+//   fill-only-when-unset rule for first/second person is what this
+//   path deliberately skips). memo/style arrive as freshly rewritten
+//   text, not integrated with the old tone (the payload note says so).
+// - catchphrase: replaced by the write-back's set (split, deduped,
+//   F-6 deletion records still honored — a deleted item is never
+//   resurrected) instead of union-merged; a manual catchphrase is
+//   left exactly as it is. If every returned item is tombstoned, the
+//   stored value is kept rather than cleared by a filtered-out set.
+function applyRegeneratedAutoSpeechFields(
+  data: ProfileData,
+  updates: Partial<Record<SpeechFieldKey, string>>,
+): ProfileData {
+  const next: Partial<Record<SpeechFieldKey, string>> = { ...updates };
+  if (next.catchphrase && data.speech.sources.catchphrase !== "manual") {
+    const tombstoned = new Set(data.deletion_records?.catchphrases ?? []);
+    const items: string[] = [];
+    for (const item of splitCatchphraseItems(next.catchphrase)) {
+      if (!items.includes(item) && !tombstoned.has(item)) items.push(item);
+    }
+    let joined = "";
+    for (const item of items) {
+      const candidate = joined ? `${joined}／${item}` : item;
+      if (candidate.length > 1000) break;
+      joined = candidate;
+    }
+    if (joined) next.catchphrase = joined;
+    else delete next.catchphrase;
+  }
+  if (Object.keys(next).length === 0) return data;
+  return applyAutoSpeechFields(data, next);
+}
+
+// CR-32: apply a regenerate_from_background trial write-back's flavor
+// traits with REPLACEMENT rules instead of the CR-20 merge: the auto
+// traits become exactly the write-back's set — existing auto traits
+// absent from the write-back are removed, so traits inferred from the
+// OLD 人物設定 text do not linger. Manual traits are kept exactly and
+// the level never changes. F-6 deletion records are honored (a deleted
+// label or example line is never resurrected), and an incoming trait
+// whose label collides with a manual trait is dropped (manual wins).
+// A same-label auto trait keeps its id and its user-adjustable
+// settings (enabled / frequency / auto_examples) while its examples
+// and scenes are replaced by the new inference; a new label is added
+// as a fresh auto trait with the usual write-back defaults. Called
+// only when the write-back actually carries traits — an absent
+// flavor_traits field leaves the stored traits untouched, exactly as
+// the merge path does.
+function applyRegeneratedAutoFlavorTraits(
+  data: ProfileData,
+  incoming: ExtractedFlavorTrait[],
+): ProfileData {
+  const flavor = data.flavor ?? emptyFlavor;
+  const manualLabels = new Set(
+    flavor.traits.filter((t) => t.source === "manual").map((t) => t.label),
+  );
+  const tombstonedLabels = new Set(data.deletion_records?.flavor_labels ?? []);
+  const tombstonedExamples = data.deletion_records?.flavor_examples ?? {};
+  const incomingByLabel = new Map<string, ExtractedFlavorTrait>();
+  for (const inc of incoming) {
+    if (manualLabels.has(inc.label)) continue;
+    if (tombstonedLabels.has(inc.label)) continue;
+    if (!incomingByLabel.has(inc.label)) incomingByLabel.set(inc.label, inc);
+  }
+  const traits: FlavorTrait[] = [];
+  let added = 0;
+  const freshTrait = (inc: ExtractedFlavorTrait): FlavorTrait => {
+    const deadExamples = new Set(tombstonedExamples[inc.label] ?? []);
+    return {
+      id: `ft_auto_${Date.now().toString(36)}_${added++}_${Math.random().toString(36).slice(2, 7)}`,
+      label: inc.label,
+      examples: inc.examples.filter((ex) => !deadExamples.has(ex)).slice(0, 10),
+      scenes: [...inc.scenes],
+      enabled: inc.enabled,
+      source: "auto" as const,
+      auto_examples: inc.auto_examples ?? true,
+      frequency: inc.frequency ?? null,
+    };
+  };
+  for (const t of flavor.traits) {
+    if (t.source === "manual") {
+      traits.push({ ...t, examples: [...t.examples], scenes: [...t.scenes] });
+      continue;
+    }
+    const inc = incomingByLabel.get(t.label);
+    if (!inc) continue; // auto trait absent from the new set: removed
+    incomingByLabel.delete(t.label);
+    const deadExamples = new Set(tombstonedExamples[inc.label] ?? []);
+    traits.push({
+      ...t,
+      examples: inc.examples.filter((ex) => !deadExamples.has(ex)).slice(0, 10),
+      scenes: [...inc.scenes],
+    });
+  }
+  for (const inc of incomingByLabel.values()) {
+    traits.push(freshTrait(inc));
   }
   return { ...data, flavor: { level: flavor.level, traits } };
 }
@@ -2075,23 +2227,41 @@ function buildLinkSummaryPayload(
 // pin — opts.baseGreeting lets createGenerationRequest preserve the
 // ORIGINAL pin when it refreshes an already-pending request;
 // otherwise the profile's current greeting is pinned.
+// CR-32: opts.regenerateFromBackground marks the request as a
+// 人物設定-text-change regeneration — the payload gains the
+// regenerate_from_background marker (completeGenerationRequest keys
+// its replacement rules off it) and the speech/flavor notes state the
+// replacement rules instead of the CR-20 merge rules, so the chat
+// side re-infers from scratch. Without the option the payload is
+// exactly as before (no marker key at all).
 function buildTrialPayload(
   data: ProfileData,
   callerValues?: Record<string, unknown>,
-  opts?: { baseGreeting?: string },
+  opts?: { baseGreeting?: string; regenerateFromBackground?: boolean },
 ): string {
   const obj: Record<string, unknown> = { ...(callerValues ?? {}) };
   Object.assign(obj, toneMaterialFields(data));
   obj.user_relationship_note = USER_RELATIONSHIP_NOTE;
   obj.video_notes_note = VIDEO_NOTES_NOTE;
-  obj.speech_note = SPEECH_PAYLOAD_NOTE;
-  obj.speech_merge_note = SPEECH_MERGE_NOTE;
+  if (opts?.regenerateFromBackground) {
+    obj.regenerate_from_background = true;
+    obj.regenerate_from_background_note = BACKGROUND_REGEN_NOTE;
+    obj.speech_note = BACKGROUND_REGEN_SPEECH_NOTE;
+    obj.speech_merge_note = BACKGROUND_REGEN_SPEECH_NOTE;
+  } else {
+    obj.speech_note = SPEECH_PAYLOAD_NOTE;
+    obj.speech_merge_note = SPEECH_MERGE_NOTE;
+  }
   // CR-29: trial payloads carry the same two-stage fetch fields (the
   // greeting/tone inference reads the same background links).
   obj.fetch_policy = "two_stage_text_then_browser";
   obj.link_fetch_note = LINK_FETCH_FALLBACK_NOTE;
   obj.fetch_fallback_note = LINK_FETCH_FALLBACK_NOTE;
-  obj.flavor_note = FLAVOR_PAYLOAD_NOTE;
+  // CR-32: a regeneration request states the flavor replacement rule
+  // instead of the CR-20 merge rule (see the speech notes above).
+  obj.flavor_note = opts?.regenerateFromBackground
+    ? BACKGROUND_REGEN_FLAVOR_NOTE
+    : FLAVOR_PAYLOAD_NOTE;
   // CR-19: acting — respond in the portrayal/situation (no keys when
   // unset or failed, CR-21).
   Object.assign(obj, portrayalFields(data, portrayalActingNote));
@@ -2100,6 +2270,68 @@ function buildTrialPayload(
   // F-4 (TC-19): pin the greeting as it stands at queue time.
   obj.base_greeting = opts?.baseGreeting ?? data.greeting;
   return JSON.stringify(obj);
+}
+
+// CR-32: queue the 人物設定-text-change regeneration — exactly one
+// trial_conversation request carrying the regenerate_from_background
+// marker and the re-inference instruction, built from the profile as
+// just saved (updated background text as the main material, current
+// greeting pinned as base_greeting per F-4). When an open
+// trial_conversation request already exists for the profile, no new
+// request is created: the open one's payload is replaced with the
+// freshly built regeneration payload (a pending one is preferred when
+// both a pending and a processing request exist). The preparation
+// state is NOT touched — a profile whose greeting is already on file
+// stays done while the regeneration waits. Returns the request id.
+async function queueBackgroundRegenRequest(
+  ctx: Ctx,
+  profileId: string,
+  profileName: string,
+  data: ProfileData,
+): Promise<string> {
+  const db = ctx.db<typeof schema>();
+  const payload = buildTrialPayload(
+    data,
+    {
+      name: profileName,
+      speech_style: data.speech.style,
+      tuning: data.speech.tuning,
+      call_user_as: data.call_user_as,
+      background: data.background.text,
+      background_text: data.background.text,
+      links: data.background.links,
+      note: BACKGROUND_REGEN_NOTE,
+    },
+    { regenerateFromBackground: true },
+  );
+  const rows = await db
+    .select()
+    .from(schema.generationRequests)
+    .where(
+      and(
+        eq(schema.generationRequests.profileId, profileId),
+        eq(schema.generationRequests.kind, "trial_conversation"),
+      ),
+    );
+  const open = rows.filter((r) => isOpenStatus(r.status));
+  const existing = open.find((r) => r.status === "pending") ?? open[0];
+  const now = new Date();
+  if (existing) {
+    await db
+      .update(schema.generationRequests)
+      .set({ payload, updatedAt: now })
+      .where(eq(schema.generationRequests.id, existing.id));
+    return existing.id;
+  }
+  const id = newId("gen");
+  await insertPendingGenerationRequest(db, {
+    id,
+    profileId,
+    kind: "trial_conversation",
+    payload,
+    now,
+  });
+  return id;
 }
 
 // ---------------------------------------------------------------------------
@@ -2418,7 +2650,7 @@ function mergePreservingManagedFields(
   if (!allowClear.includes("images") && out.images.length === 0 && beforeRecovered.images.length > 0) {
     out.images = beforeRecovered.images.map((img) => ({ ...img }));
   }
-  // --- image_base: type / image_ref / elements (all 13 keys) ---
+  // --- image_base: type / image_ref / elements (all 14 keys) ---
   if (!allowClear.includes("image_base")) {
     const inBase = out.image_base;
     const beforeBase = before.image_base;
@@ -2833,7 +3065,7 @@ const profileImageOutSchema = imageEntrySchema.extend({
 });
 
 // CR-30/CR-31 (rebuilt): the image entry form used ONLY by
-// exportAllProfiles — the primary uploaded image's entry additionally
+// exportAllProfiles — the primary blob-stored image's entry additionally
 // carries thumb_base64 (the handover variant's base64; the field is
 // omitted entirely when no variant fits the caps or the primary is
 // not an upload). getProfile / listProfiles / exportProfile keep the
@@ -2991,7 +3223,7 @@ function thumbKeyFor(sourceId: string): string {
 // CR-30/CR-31 (rebuilt on v1.9): handover variant for the chara-chat
 // image handover. exportAllProfiles — and ONLY exportAllProfiles —
 // attaches `thumb_base64` to a profile's primary image entry when
-// that entry is an uploaded image (is_primary + source "upload").
+// that entry is a blob-stored image (is_primary + source "upload" or "generated").
 // The value is the base64 of a DEDICATED variant image (never the
 // display thumbnail, never the original): WebP, longest side
 // <= HANDOVER_MAX_SIZE px, decoded size <= HANDOVER_MAX_BYTES, base64
@@ -3078,6 +3310,327 @@ function findPrimaryImageEntry(
   );
 }
 
+// An image entry whose bytes live in this app's blob storage: a user
+// upload, or a generated image registered by a generation write-back
+// (source "generated"). Both behave identically for thumbnails and
+// the chara-chat handover variant; only the recorded origin differs.
+function isStoredBlobSource(source: string): boolean {
+  return source === "upload" || source === "generated";
+}
+
+// 画像登録の必須化: a generated image only reaches the list card /
+// grid / detail when it is REGISTERED on the profile (an images entry
+// flagged is_primary). Setting the avatar chat-side, or writing back a
+// bare file path / candidate id, leaves the profile with no displayable
+// image — the card stays blank, and a regeneration write-back that is
+// merely appended behind the existing primary leaves the card showing
+// the OLD image. These notes ride on every image_generation payload,
+// every profile_apply payload, and every switch-request output (added
+// server-side, so client-built payloads and already-queued requests
+// carry them too), and completeGenerationRequest enforces them: a
+// completed image_generation write-back with no registrable image is
+// recorded as a failure instead of marking the image item done.
+const IMAGE_REGISTRATION_NOTE =
+  "画像登録について（必須）：生成した画像は、完了を書き戻す前に必ずこのプロファイルへ登録してください。手順は次のどちらかです。(1) uploadImage アクション（profile_id はこのリクエストの profile_id、make_primary: true）で生成画像を登録し、その blob_key（と file）を completeGenerationRequest の result に含める。(2) result に data_base64 と mime_type（image/png / image/jpeg / image/webp）を含める（result の上限に収まる小さい画像のみ。大きな画像は (1) の uploadImage 経路を使ってください）。登録された画像は既存画像の有無にかかわらず代表画像になり、一覧カードに表示されます。画像を登録せずに完了を書き戻すと失敗として記録され、カードにも表示されません。ファイルパスや候補IDだけの書き戻しでは登録になりません。";
+const SWITCH_IMAGE_REGISTRATION_NOTE =
+  "画像登録について：要素指定などで画像を生成して切り替えた／反映した場合は、その生成画像を必ずこのプロファイルへも登録してください（uploadImage アクションで profile_id にこのプロファイルを指定し make_primary: true で登録する。profile_apply の書き戻し result に data_base64 + mime_type、または登録済みの blob_key / url を含める形でも登録されます）。アバターとしてセットしただけではプロファイルに画像が残らず、一覧カードに画像が表示されません。登録すると代表画像になりカードに表示されます。";
+const IMAGE_WRITEBACK_MISSING_REASON =
+  "書き戻しに画像が含まれていませんでした";
+
+// Attach the registration instruction to a payload object: always as
+// its own image_registration_note field, and appended to the free-text
+// note (when the payload carries one) so a reader that only follows
+// `note` still sees it. Idempotent — a payload that already states it
+// is left alone.
+function withImageRegistrationNote(
+  obj: Record<string, unknown>,
+  note: string,
+): Record<string, unknown> {
+  obj.image_registration_note = note;
+  if (typeof obj.note === "string") {
+    if (!obj.note.includes("画像登録について"))
+      obj.note = obj.note ? `${obj.note} ${note}` : note;
+  } else if (obj.note === undefined) {
+    obj.note = note;
+  }
+  return obj;
+}
+
+// The same attachment for a stored payload string (read-time repair
+// for requests queued before the note existed). A payload that
+// already carries the instruction is returned untouched.
+function ensurePayloadImageRegistrationNote(
+  payload: string,
+  kind: string,
+): string {
+  if (kind !== "image_generation" && kind !== "profile_apply")
+    return payload;
+  if (payload.includes("画像登録について")) return payload;
+  const obj = parsePayloadObject(payload);
+  withImageRegistrationNote(
+    obj,
+    kind === "image_generation"
+      ? IMAGE_REGISTRATION_NOTE
+      : SWITCH_IMAGE_REGISTRATION_NOTE,
+  );
+  return JSON.stringify(obj);
+}
+
+// Sniff the image type from magic bytes — a data_base64 write-back is
+// only trusted as an image when the bytes actually look like one (or
+// carry a plausible declared mime type; see registerGeneratedImage).
+function sniffImageMime(bytes: Buffer): string | null {
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  )
+    return "image/png";
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff)
+    return "image/jpeg";
+  if (
+    bytes.length >= 12 &&
+    bytes.toString("ascii", 0, 4) === "RIFF" &&
+    bytes.toString("ascii", 8, 12) === "WEBP"
+  )
+    return "image/webp";
+  if (
+    bytes.length >= 6 &&
+    (bytes.toString("ascii", 0, 6) === "GIF87a" ||
+      bytes.toString("ascii", 0, 6) === "GIF89a")
+  )
+    return "image/gif";
+  return null;
+}
+
+type GeneratedImageRegistration =
+  | { ok: true; entry: ImageEntry; via: string }
+  | { ok: false };
+
+// Register the image a generation write-back carries onto the profile
+// and make it THE primary image, whatever was primary before (the old
+// images stay in the list). Accepted shapes, in priority order:
+//   1. data_base64 (+ mime_type) — stored as an owned blob here;
+//   2. blob_key of an already-stored blob (the uploadImage-first
+//      route; an entry already on the profile is simply promoted);
+//   3. url / an http(s) file — registered as a URL image;
+//   4. file / image_ref matching an existing displayable entry (the
+//      already-registered confirmation).
+// A bare chat-side file path matches none of these: it is not
+// displayable, so it does not count as registration. On success the
+// candidate_id (which referred to the old representative) is cleared,
+// image_base becomes type "image" with image_ref synced to the new
+// primary, and the image preparation item is done. Returns ok:false
+// when the write-back carries no registrable image at all.
+async function registerGeneratedImage(
+  ctx: Ctx,
+  profileId: string,
+  data: ProfileData,
+  parsed: Record<string, unknown>,
+): Promise<GeneratedImageRegistration> {
+  const asObj = (v: unknown): Record<string, unknown> | null =>
+    v && typeof v === "object" && !Array.isArray(v)
+      ? (v as Record<string, unknown>)
+      : null;
+  const nested =
+    asObj(parsed.image) ??
+    (Array.isArray(parsed.images) ? asObj(parsed.images[0]) : null);
+  const pick = (...keys: string[]): string | null => {
+    for (const src of [parsed, nested]) {
+      if (!src) continue;
+      for (const key of keys) {
+        const v = src[key];
+        if (typeof v === "string" && v.trim()) return v.trim();
+      }
+    }
+    return null;
+  };
+  let dataBase64 = pick("data_base64", "image_base64", "base64");
+  let mimeType = pick("mime_type", "mime", "content_type");
+  const blobKey = pick("blob_key", "blobKey");
+  const file = pick("file");
+  let url = pick("url", "image_url", "file_url");
+  const baseObj = asObj(parsed.image_base);
+  const imageRef =
+    pick("image_ref") ??
+    (baseObj && typeof baseObj.image_ref === "string" && baseObj.image_ref.trim()
+      ? baseObj.image_ref.trim()
+      : null);
+  // A data: URI in any of the image fields is a data_base64 payload.
+  for (const candidate of [dataBase64, url, file]) {
+    if (candidate && candidate.startsWith("data:")) {
+      const m = candidate.match(/^data:([^;,]+)?(;base64)?,([\s\S]*)$/);
+      if (m && m[3]) {
+        if (!dataBase64 || dataBase64 === candidate) dataBase64 = m[3];
+        if (!mimeType && m[1]) mimeType = m[1];
+      }
+      if (url === candidate) url = null;
+      break;
+    }
+  }
+
+  const finish = (entryId: string, via: string): GeneratedImageRegistration => {
+    // F-7: the representative image changed (or was re-confirmed), so a
+    // stored candidate_id no longer refers to it.
+    data.candidate_id = null;
+    data.image_base = { ...data.image_base, type: "image" };
+    syncImageBaseRef(data, true);
+    data.preparation = { ...data.preparation, image: "done" };
+    data.preparation_errors = { ...data.preparation_errors, image: null };
+    const entry = data.images.find((i) => i.id === entryId);
+    return entry ? { ok: true, entry, via } : { ok: false };
+  };
+  const promoteExisting = (
+    entry: ImageEntry,
+    via: string,
+  ): GeneratedImageRegistration => {
+    // The write-back confirms this entry as the generated image, so
+    // its recorded origin becomes "generated" even when it was first
+    // registered through uploadImage (source "upload") or as a URL.
+    data.images = data.images.map((img) => ({
+      ...img,
+      is_primary: img.id === entry.id,
+      ...(img.id === entry.id ? { source: "generated" } : {}),
+    }));
+    return finish(entry.id, via);
+  };
+  const appendNew = (
+    entry: Omit<ImageEntry, "is_primary">,
+    via: string,
+  ): GeneratedImageRegistration => {
+    // images is schema-capped at 30 — make room by dropping the oldest
+    // non-primary entries instead of letting the stored JSON outgrow
+    // the schema (which would break every later read of the profile).
+    while (data.images.length >= 30) {
+      const idx = data.images.findIndex((i) => !i.is_primary);
+      data.images.splice(idx >= 0 ? idx : 0, 1);
+    }
+    appendImage(data, entry, true);
+    return finish(entry.id, via);
+  };
+  const displayable = (img: ImageEntry): boolean =>
+    !!img.blob_key || /^https?:\/\//.test(img.file);
+
+  // 1. data_base64: store the bytes as an owned blob, like uploadImage.
+  if (dataBase64) {
+    const compact = dataBase64.replace(/\s+/g, "");
+    if (/^[A-Za-z0-9+/]+={0,2}$/.test(compact) && compact.length % 4 !== 1) {
+      const bytes = Buffer.from(compact, "base64");
+      const sniffed = sniffImageMime(bytes);
+      const declared =
+        mimeType &&
+        ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(
+          mimeType,
+        )
+          ? mimeType
+          : null;
+      const mime = sniffed ?? declared;
+      if (mime && bytes.length > 0 && bytes.length <= 10 * 1024 * 1024) {
+        const key = `avatars/${profileId}/${newId("img")}`;
+        await ctx.blobs.put(key, bytes, { contentType: mime });
+        return appendNew(
+          { id: newId("im"), file: key, blob_key: key, source: "generated" },
+          "data_base64",
+        );
+      }
+    }
+  }
+
+  // 2. blob_key (or an avatars/ file reference): the uploadImage-first
+  // route. An entry already on the profile is promoted in place; a
+  // stored blob with no entry yet gets one. A dangling key whose blob
+  // does not exist registers nothing.
+  const blobCandidate =
+    blobKey ?? (file && file.startsWith("avatars/") ? file : null);
+  if (blobCandidate) {
+    const existing = data.images.find((i) => i.blob_key === blobCandidate);
+    if (existing) return promoteExisting(existing, "blob_key");
+    let stored = false;
+    try {
+      stored = !!(await ctx.blobs.head(blobCandidate));
+    } catch {
+      stored = false;
+    }
+    if (stored) {
+      return appendNew(
+        {
+          id: newId("im"),
+          file: blobCandidate,
+          blob_key: blobCandidate,
+          source: "generated",
+        },
+        "blob_key",
+      );
+    }
+  }
+
+  // 3. url / http(s) file / http(s) image_ref: a URL image.
+  const urlCandidate =
+    url ??
+    (file && /^https?:\/\//.test(file) ? file : null) ??
+    (imageRef && /^https?:\/\//.test(imageRef) ? imageRef : null);
+  if (urlCandidate && urlCandidate.length <= 2000) {
+    let valid = false;
+    try {
+      const u = new URL(urlCandidate);
+      valid = u.protocol === "http:" || u.protocol === "https:";
+    } catch {
+      valid = false;
+    }
+    if (valid) {
+      const existing = data.images.find(
+        (i) => i.file === urlCandidate && displayable(i),
+      );
+      if (existing) return promoteExisting(existing, "url");
+      return appendNew(
+        { id: newId("im"), file: urlCandidate, blob_key: null, source: "generated" },
+        "url",
+      );
+    }
+  }
+
+  // 4. Already-registered confirmation: file / image_ref naming an
+  // existing displayable entry (e.g. uploadImage already registered
+  // it and the write-back just points at it).
+  for (const ref of [file, imageRef]) {
+    if (!ref) continue;
+    const existing = data.images.find(
+      (i) => (i.file === ref || i.blob_key === ref) && displayable(i),
+    );
+    if (existing) return promoteExisting(existing, "existing");
+  }
+
+  return { ok: false };
+}
+
+// The result JSON stored on the request after a data_base64
+// registration: the image bytes themselves are dropped (they now live
+// in blob storage) and replaced by the registered entry's identity, so
+// request lists never carry the payload back to the client.
+function sanitizedImageResult(
+  parsed: Record<string, unknown>,
+  entry: ImageEntry,
+): string {
+  const out: Record<string, unknown> = { ...parsed };
+  for (const key of ["data_base64", "image_base64", "base64"]) delete out[key];
+  const nested = out.image;
+  if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+    const img: Record<string, unknown> = {
+      ...(nested as Record<string, unknown>),
+    };
+    for (const key of ["data_base64", "image_base64", "base64"])
+      delete img[key];
+    out.image = img;
+  }
+  out.image_id = entry.id;
+  out.file = entry.file;
+  out.blob_key = entry.blob_key;
+  out.source = entry.source;
+  return JSON.stringify(out);
+}
+
 // CR-28: the reference image handed to the chat side for generation is
 // ALWAYS resolved from the profile's current primary image — never from
 // a free-floating image_ref value. Uploaded images travel with `url`
@@ -3088,7 +3641,7 @@ function findPrimaryImageEntry(
 // profile — when the reference cannot be obtained, the chat side fails
 // the request visibly instead.
 const REFERENCE_IMAGE_NOTE =
-  "参照画像について：アバター生成・作成の参照画像は reference_image（現在の代表画像）だけです。source が upload の場合は url（このアプリが画像表示に使う配信URL）を開いて実物を取得してください（blob_key はアプリ内部の保存キーで、そのままでは開けません）。プロファイル内に残っている他のURLや、現在の代表画像と一致しない image_ref の値を参照画像の代わりに使わないでください。reference_image を取得できない場合は、別の画像で代用せず、書き戻しで failed にして「参照画像を取得できなかった」旨を理由に明記してください。";
+  "参照画像について：アバター生成・作成の参照画像は reference_image（現在の代表画像）だけです。source が upload または generated の場合は url（このアプリが画像表示に使う配信URL）を開いて実物を取得してください（blob_key はアプリ内部の保存キーで、そのままでは開けません）。プロファイル内に残っている他のURLや、現在の代表画像と一致しない image_ref の値を参照画像の代わりに使わないでください。reference_image を取得できない場合は、別の画像で代用せず、書き戻しで failed にして「参照画像を取得できなかった」旨を理由に明記してください。";
 
 type ReferenceImage = {
   id: string | null;
@@ -3166,16 +3719,26 @@ async function buildReferenceImage(
 async function ensureThumbUrl(
   ctx: Ctx,
   img: Pick<ImageEntry, "blob_key" | "file" | "source">,
+  opts?: { force?: boolean },
 ): Promise<string | null> {
   const blobKey = img.blob_key;
   const sourceUrl =
-    !blobKey && img.source === "url" && /^https?:\/\//.test(img.file)
-      ? img.file
-      : null;
+    !blobKey && /^https?:\/\//.test(img.file) ? img.file : null;
   if (!blobKey && !sourceUrl) return null;
   const key = thumbKeyFor(blobKey ?? (sourceUrl as string));
   try {
-    if (await ctx.blobs.head(key)) return await ctx.blobs.getUrl(key);
+    // Thumbnails are content-addressed by the source blob key / URL, so
+    // a newly registered image normally gets a fresh thumbnail key and
+    // no stale cache can survive. `force` covers the one case where
+    // the key does NOT change — the same URL re-registered after the
+    // remote image changed — by dropping the cached thumbnail first.
+    if (opts?.force) {
+      try {
+        await ctx.blobs.delete(key);
+      } catch {
+        // Best-effort: regeneration below overwrites it anyway.
+      }
+    } else if (await ctx.blobs.head(key)) return await ctx.blobs.getUrl(key);
     const res = await ctx.executePrivileged(privileged.makeThumbnail, {
       space_dir: ctx.spaceDir,
       blob_key: blobKey,
@@ -3206,7 +3769,7 @@ type HandoverVariant = {
 
 // CR-30/CR-31 (rebuilt): returns the handover variant for one image
 // entry, generating and storing the variant first when it does not
-// exist yet. Only uploaded images (source "upload" with a stored
+// exist yet. Only blob-stored images (source "upload"/"generated" with a stored
 // blob) have a variant; anything else returns null. The caps are
 // re-verified HERE on the exact value about to be handed over — the
 // host-reported decoded byte count against the base64 character
@@ -3222,7 +3785,7 @@ async function ensureHandoverBase64(
   ctx: Ctx,
   img: Pick<ImageEntry, "blob_key" | "file" | "source">,
 ): Promise<HandoverVariant | null> {
-  if (img.source !== "upload" || !img.blob_key) return null;
+  if (!isStoredBlobSource(img.source) || !img.blob_key) return null;
   const blobKey = img.blob_key;
   const key = handoverKeyFor(blobKey);
   const noneKey = handoverNoneKeyFor(blobKey);
@@ -3315,22 +3878,23 @@ async function resolveEntryUrl(
 async function pregeneratePrimaryThumb(
   ctx: Ctx,
   data: ProfileData,
+  opts?: { forceThumb?: boolean },
 ): Promise<void> {
   const ref = data.image_base.image_ref;
   const primary = findPrimaryImageEntry(data);
   if (primary) {
-    await ensureThumbUrl(ctx, primary);
+    await ensureThumbUrl(ctx, primary, { force: opts?.forceThumb });
     // CR-30/CR-31 (rebuilt): pre-generate the chara-chat handover
     // variant alongside the display thumbnail, so exportAllProfiles
     // normally finds it ready (its on-demand generation stays as the
-    // safety net). Uploaded primaries only — URL primaries never get
+    // safety net). Blob-stored primaries only — URL primaries never get
     // a variant. Best-effort: ensureHandoverBase64 never throws.
     // Shortcut: this path discards the return value, so when the
     // variant blob already exists there is nothing to do — skip
     // ensureHandoverBase64 (and its privileged call) entirely. (The
     // export / chunk paths cannot use this shortcut: they need the
     // base64 string itself.)
-    if (primary.source === "upload" && primary.blob_key) {
+    if (isStoredBlobSource(primary.source) && primary.blob_key) {
       let variantStored = false;
       try {
         variantStored = !!(await ctx.blobs.head(
@@ -3346,7 +3910,11 @@ async function pregeneratePrimaryThumb(
     return;
   }
   if (ref && /^https?:\/\//.test(ref)) {
-    await ensureThumbUrl(ctx, { blob_key: null, file: ref, source: "url" });
+    await ensureThumbUrl(
+      ctx,
+      { blob_key: null, file: ref, source: "url" },
+      { force: opts?.forceThumb },
+    );
   }
 }
 
@@ -3419,6 +3987,80 @@ async function openCountsByProfile(
   return counts;
 }
 
+// Retroactive image-source correction: images registered by an
+// image_generation write-back before source "generated" was recorded
+// still carry source "upload" (the uploadImage-first route) or "url".
+// The completed request's result names the registered image by
+// blob_key / file, so an entry matching one of those refs IS a
+// generated image and is reported as source "generated" on read.
+// Only completed image_generation results count — a profile_apply
+// result's image_ref points at the pre-existing primary, so including
+// it would mislabel manual uploads. Entries no completed generation
+// result names keep their recorded source (manual uploads stay
+// "upload"). Stored data is not rewritten here; a later save through
+// the edit form carries the corrected source back into storage.
+function generatedImageRefsFromResult(result: string | null): string[] {
+  if (!result) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(result);
+  } catch {
+    return [];
+  }
+  const refs: string[] = [];
+  const collect = (v: unknown) => {
+    if (!v || typeof v !== "object" || Array.isArray(v)) return;
+    const obj = v as Record<string, unknown>;
+    for (const key of ["blob_key", "blobKey", "file"]) {
+      const value = obj[key];
+      if (typeof value === "string" && value.trim()) refs.push(value.trim());
+    }
+  };
+  collect(parsed);
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const obj = parsed as Record<string, unknown>;
+    collect(obj.image);
+    if (Array.isArray(obj.images)) for (const img of obj.images) collect(img);
+  }
+  return refs;
+}
+
+// Batched form for list paths: one query for every profile's
+// completed image_generation results, grouped by profile id.
+async function generatedImageRefsByProfile(
+  ctx: Ctx,
+  profileIds: string[],
+): Promise<Map<string, Set<string>>> {
+  const byProfile = new Map<string, Set<string>>();
+  if (profileIds.length === 0) return byProfile;
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select({
+      profileId: schema.generationRequests.profileId,
+      result: schema.generationRequests.result,
+    })
+    .from(schema.generationRequests)
+    .where(
+      and(
+        eq(schema.generationRequests.kind, "image_generation"),
+        eq(schema.generationRequests.status, "completed"),
+        inArray(schema.generationRequests.profileId, profileIds),
+      ),
+    );
+  for (const r of rows) {
+    if (!r.profileId) continue;
+    const refs = generatedImageRefsFromResult(r.result);
+    if (refs.length === 0) continue;
+    let set = byProfile.get(r.profileId);
+    if (!set) {
+      set = new Set<string>();
+      byProfile.set(r.profileId, set);
+    }
+    for (const ref of refs) set.add(ref);
+  }
+  return byProfile;
+}
+
 async function toProfileOut(
   ctx: Ctx,
   row: ProfileRow,
@@ -3431,9 +4073,32 @@ async function toProfileOut(
     // Precomputed category assignments (list paths batch these);
     // when omitted they are loaded for this profile alone.
     catInfo?: ProfileCategoryInfo;
+    // Precomputed generated-image refs for the retroactive source
+    // correction (list paths batch these); when omitted they are
+    // queried for this profile alone, and only when it has an image
+    // whose recorded source is not already "generated".
+    generatedRefs?: Set<string>;
   },
 ): Promise<z.infer<typeof profileOutSchema>> {
   const data = parseData(row.data);
+  // Retroactive source correction (see generatedImageRefsFromResult):
+  // an entry named by a completed image_generation result is reported
+  // as source "generated" even when it was first registered through
+  // uploadImage before that recording existed.
+  const generatedRefs =
+    opts?.generatedRefs ??
+    (data.images.some((img) => img.source !== "generated")
+      ? (await generatedImageRefsByProfile(ctx, [row.id])).get(row.id)
+      : undefined);
+  if (generatedRefs && generatedRefs.size > 0) {
+    data.images = data.images.map((img) =>
+      img.source !== "generated" &&
+      ((img.blob_key !== null && generatedRefs.has(img.blob_key)) ||
+        generatedRefs.has(img.file))
+        ? { ...img, source: "generated" }
+        : img,
+    );
+  }
   const db = ctx.db<typeof schema>();
   let pending_switch_count: number;
   let pending_apply_count: number;
@@ -3850,6 +4515,11 @@ const switchRequestOut = z.object({
     })
     .nullable(),
   reference_image_note: z.string().nullable(),
+  // 画像登録の必須化: always present — when the switch generates a new
+  // image (element specification etc.), that image must also be
+  // registered on the profile (uploadImage, make_primary) or the list
+  // card has no image to show.
+  image_registration_note: z.string(),
   created_at: z.string(),
   updated_at: z.string(),
 });
@@ -3865,6 +4535,23 @@ function switchPhrase(profileName: string, requestId: string): string {
 // trigger for the chat-side agent to apply the update.
 function applyPhrase(profileName: string, requestId: string): string {
   return `アバター総合管理で「${profileName}」のプロファイル更新の即時反映リクエストを作成しました（リクエストID: ${requestId}）。反映を処理してください。`;
+}
+
+// CR-32: the 人物設定-text-change regeneration request gets a canned
+// phrase in the same format — updateProfile returns it as
+// background_regen_phrase so the edit form can show it for copying
+// right after the save, like the apply/switch phrases.
+function backgroundRegenPhrase(profileName: string, requestId: string): string {
+  return `アバター総合管理で「${profileName}」の人物設定が更新されました（リクエストID: ${requestId}）。更新後の人物設定から口調・挨拶文・フレーバーを再生成して書き戻してください。`;
+}
+
+// Image (re)generation requests get a canned phrase in the same format,
+// so the detail screen's 「画像を再生成」 button can show it for copying
+// right after queueing — the paste is the trigger for the chat side to
+// generate from the payload's elements (自由記述 included) and write
+// the image back.
+function imageGenerationPhrase(profileName: string, requestId: string): string {
+  return `アバター総合管理で「${profileName}」の画像生成リクエストを作成しました（リクエストID: ${requestId}）。要素指定から画像を生成して書き戻してください。`;
 }
 
 // The switch-request output assembly, shared by toSwitchOutMany's
@@ -3901,6 +4588,7 @@ function buildSwitchOut(
     // primary image (see buildReferenceImage).
     reference_image: reference,
     reference_image_note: reference ? REFERENCE_IMAGE_NOTE : null,
+    image_registration_note: SWITCH_IMAGE_REGISTRATION_NOTE,
     created_at: row.createdAt.toISOString(),
     updated_at: row.updatedAt.toISOString(),
   };
@@ -3971,9 +4659,9 @@ const generationRequestOut = z.object({
   status: z.enum(["pending", "processing", "completed", "failed"]),
   result: z.string().nullable(),
   reason: z.string().nullable(),
-  // CR-04: canned phrase for profile_apply requests (same format as the
-  // switch phrase) so the user can paste it into chat as the trigger.
-  // Null for other kinds.
+  // CR-04: canned phrase for profile_apply and image_generation
+  // requests (same format as the switch phrase) so the user can paste
+  // it into chat as the trigger. Null for other kinds.
   phrase: z.string().nullable(),
   created_at: z.string(),
   updated_at: z.string(),
@@ -3999,7 +4687,11 @@ function buildGenOut(
     result: row.result,
     reason: row.reason,
     phrase:
-      row.kind === "profile_apply" && name ? applyPhrase(name, row.id) : null,
+      name && row.kind === "profile_apply"
+        ? applyPhrase(name, row.id)
+        : name && row.kind === "image_generation"
+          ? imageGenerationPhrase(name, row.id)
+          : null,
     created_at: row.createdAt.toISOString(),
     updated_at: row.updatedAt.toISOString(),
   };
@@ -4081,8 +4773,15 @@ async function toGenOutMany(
       row,
       row.profileId ? (nameById.get(row.profileId) ?? null) : null,
     );
-    const payload = payloadOverride.get(row.id);
-    return payload ? { ...out, payload } : out;
+    const payload = payloadOverride.get(row.id) ?? out.payload;
+    // 画像登録の必須化: image_generation / profile_apply payloads
+    // always carry the registration instruction — including requests
+    // queued before it existed (read-time attachment, like the
+    // reference resolution above; the stored payload is untouched).
+    return {
+      ...out,
+      payload: ensurePayloadImageRegistrationNote(payload, row.kind),
+    };
   });
 }
 
@@ -4357,7 +5056,7 @@ async function insertProfile(
 export const Actions = {
   listProfiles: defineAction({
     description:
-      "Lists avatar profiles (not deleted) in the requested sort order, plus the active profile id and the latest switch requests. CR-25: the list form is lightweight — each profile carries only its primary image entry (with a server-generated WebP thumbnail URL, max 768px, in thumb_url alongside the original url), long background text / link summaries are truncated to the excerpts the list and focus views show, avatar_memory / video_notes are emptied, and pending-request counts are computed with two batched queries for the whole list. Use getProfile for a profile's full body.",
+      "Lists avatar profiles (not deleted) in the requested sort order, plus the active profile id and the switch requests for the list panel: every open (pending/processing) request for a non-trashed profile, however old, merged with the latest 5 requests overall as history — an open request is never pushed out by newer ones. CR-25: the list form is lightweight — each profile carries only its primary image entry (with a server-generated WebP thumbnail URL, max 768px, in thumb_url alongside the original url), long background text / link summaries are truncated to the excerpts the list and focus views show, avatar_memory / video_notes are emptied, and pending-request counts are computed with two batched queries for the whole list. Use getProfile for a profile's full body.",
     request: z.object({
       sort: z.enum(["last_used", "name", "created"]).default("last_used"),
       // Category filter: when set, only profiles assigned to this
@@ -4411,21 +5110,51 @@ export const Actions = {
       // openCountsByProfile, whose reads fetch only the open rows in
       // SQL (R-1) and whose counting keeps the countOpen filter.
       const countsByProfile = await openCountsByProfile(ctx);
+      const generatedRefsByProfile = await generatedImageRefsByProfile(
+        ctx,
+        sorted.map((r) => r.id),
+      );
       const profiles = await Promise.all(
         sorted.map((r) =>
           toProfileOut(ctx, r, {
             light: true,
             counts: countsByProfile.get(r.id) ?? ZERO_PENDING_COUNTS,
             catInfo: catInfoByProfile.get(r.id),
+            generatedRefs: generatedRefsByProfile.get(r.id) ?? new Set<string>(),
           }),
         ),
       );
       const active = rows.find((r) => r.isActive);
-      const reqRows = await db
+      // The switch-request panel must never lose an OPEN request:
+      // taking only the latest 5 rows pushed an old pending switch
+      // (デデデ大王(アニメ), 2026-12-02) out of the list screen once
+      // five newer switches had been made, so it looked gone while
+      // still pending. Return every open request (for non-trashed
+      // profiles, matching listPendingSwitchRequests' F-8 rule)
+      // merged with the latest 5 rows overall as history.
+      const latestReqRows = await db
         .select()
         .from(schema.switchRequests)
         .orderBy(desc(schema.switchRequests.createdAt))
         .limit(5);
+      const openReqRows = await db
+        .select()
+        .from(schema.switchRequests)
+        .where(
+          or(
+            eq(schema.switchRequests.status, "pending"),
+            eq(schema.switchRequests.status, "processing"),
+          ),
+        )
+        .orderBy(desc(schema.switchRequests.createdAt));
+      const liveProfileIds = new Set(allRows.map((r) => r.id));
+      const reqById = new Map(latestReqRows.map((r) => [r.id, r]));
+      for (const r of openReqRows) {
+        if (liveProfileIds.has(r.profileId)) reqById.set(r.id, r);
+      }
+      const reqRows = [...reqById.values()].sort(
+        (a, b) => b.createdAt.getTime() - a.createdAt.getTime(),
+      );
       const switch_requests = await toSwitchOutMany(ctx, reqRows);
       return { profiles, active_id: active?.id ?? null, switch_requests };
     },
@@ -4540,7 +5269,7 @@ export const Actions = {
 
   updateProfile: defineAction({
     description:
-      "Partially updates a profile's editable fields, first saving the previous version into its history (latest 20 kept). Fields the payload leaves empty keep their stored values (D-02): images, greeting, link_summary, avatar_memory, candidate_id, summary, background text/links, call_user_as, speech style, and the whole image_base (type, image_ref, and all 13 elements — a default-stub image_base never overwrites a stored one). List a field in allow_clear to clear it intentionally (\"image_base\" / \"elements\" / \"elements:<key>\" / \"image_ref\" address the image base). If background.links were added or changed and are non-empty, a link_summary regeneration request is queued automatically and preparation returns to pending; link_summary_requeued in the response reports whether that happened. CR-03: with apply_now=true the save also queues exactly one immediate-apply request — a profile_apply generation request (payload: image_ref, primary image, name, speech style, call_user_as) when the profile is active, or a normal switch request when it is not; apply_kind/apply_request_id in the response report which. apply_now=false (default) is save-only. CR-04: apply_phrase carries the canned phrase for that request (paste it into chat to trigger it). CR-06: speech carries structured fields (structured.first_person/second_person/catchphrase/memo plus top-level call_user_as and speech.style) with per-field sources (speech.sources: auto/manual/null); values changed through this action become manual and are protected from generation write-backs, empty speech fields keep stored values unless listed in allow_clear (speech_first_person / speech_second_person / speech_catchphrase / speech_memo), and the profile_apply payload includes the merged speech fields (speech / speech_structured / speech_sources). CR-07: background.user_relationship is the optional 「私の扱い」 (what the user is to this character — master, friend, …); it is preserved on empty like the other background fields (allow_clear: \"user_relationship\" clears it intentionally), is carried in the auto link_summary requeue payload and in the profile_apply payload (user_relationship / background_user_relationship), and switch requests expose it on their output for the chat side. CR-08: data.flavor is the フレーバー設定 {level 0-5 (default 3), traits[{id, label, examples[], scenes[], enabled, source auto/manual}]}; traits added/changed through this action become manual (protected from generation write-backs), an empty traits payload keeps the stored flavor unless allow_clear lists \"flavor_traits\", and the profile_apply payload includes the merged flavor (flavor / flavor_level / flavor_traits / flavor_enabled_traits: level + enabled traits only). CR-10: data carries theme_color (#rrggbb) + theme_color_source (auto/manual/default); a manual theme color is never overwritten by automatic acquisition or stub payloads (list \"theme_color\" in allow_clear when the user changed it or returned it to automatic on purpose), and a still-default profile is initialized from its appearance elements on read. CR-14: each flavor trait also carries frequency (0-5 or null; null = follow the global level, a number overrides it for that trait only, same stage meanings as the global bar). Switch output, profile_apply payloads, and generation payloads carry per-trait effective_frequency (frequency ?? level) and frequency_is_custom; a trait with effective_frequency 0 is handed over with 0 explicitly and must be treated like a disabled trait (never shown). Legacy traits parse with frequency null, so existing profiles behave exactly as before. CR-12: each flavor trait carries auto_examples (「例文を自動作成」); when a save leaves any trait with auto_examples on and no examples, a flavor_examples generation request is queued for the profile (an already-open one is refreshed with the current targets instead of duplicated) and its id is returned as flavor_examples_request_id. The request payload carries the target traits (id/label/scenes) plus speech, summary, background summary, and user_relationship as context. CR-17: background carries video_urls (参考動画URL, kept separate from links), video_notes (tone findings from the videos' dialogue), unreadable_videos, and video_processed_urls; video_urls are preserved on empty like links (allow_clear: \"video_urls\" clears them intentionally) and the generation-managed video fields survive stub payloads. When a save leaves any video URL no transcript attempt has covered, exactly one video_transcript generation request is queued or refreshed for the profile and its id is returned as video_transcript_request_id; the profile_apply payload and the auto link_summary requeue carry video_notes as tone reference material. CR-23: video_urls may include YouTube playlist URLs (youtube.com/playlist?list=…); they are stored and queued like any other video URL, and the video_transcript payload flags them (playlist_urls + playlist_note) so the chat side transcribes every video in the list. CR-19: background.portrayal_focus is the optional 「演じる姿・状況」 (a specific portrayal/situation to bias toward — 中学生の時のみ / 闇落ちした状態 / もしものif設定 etc.); it is preserved on empty like user_relationship (allow_clear: \"portrayal_focus\" clears it intentionally). Only when set: generation payloads carry portrayal_focus + portrayal_focus_note (use ONLY the material matching that portrayal/situation; for videos pick the matching chapters/segments; if nothing matches, report that in the write-back instead of filling from other states), and the profile_apply payload carries it with the acting premise (respond in that portrayal/situation). When empty, no portrayal keys or bias instructions appear anywhere and behavior is exactly as before. CR-20: when portrayal_focus actually changes in a save (set, changed, or cleared), re-inference is queued under the new bias — a link_summary request is re-queued when the profile has background links, and a video_transcript request is re-queued with force (already-processed videos included) when it has reference videos; a save that leaves the value unchanged queues neither for this reason. CR-21: background also carries the portrayal check state (portrayal_focus_status: unknown/ok/failed, portrayal_focus_failure_reason, portrayal_focus_checks {link_summary, video_transcript: match/no_match/null}) — it is generation-managed (write-backs and this action's reset are the only writers; payloads cannot set it). When portrayal_focus actually changes, the state resets to unknown with no checks and no reason, and the CR-20 re-queue re-judges it. While the state is failed, the bias is inactive: the profile_apply payload built here carries no portrayal keys, exactly like an unused field. CR-21 addendum: CLEARING portrayal_focus (empty value + allow_clear) counts as a change exactly like setting/editing it — including while the state is failed, the reset and the re-queue (link_summary when links exist, video_transcript with force when videos exist) always fire together, so the full-material write-backs that follow restore link_summary / video_notes to normal content and the failed state/badge clears. CR-21 addendum 2: the set → cleared transition is additionally a repair trigger for avatar_memory — the re-queue payloads fired by that save (link_summary and/or video_transcript) carry the current avatar_memory with avatar_memory_repair: true and an instruction to remove any elements written into the memory because of the removed specification (keeping all other facts) and return the repaired text as the write-back's avatar_memory. A save where portrayal_focus does not actually change fires no re-queue and no memory repair, and profiles that never had a focus are completely unaffected. CR-22: the profile_apply payload queued with apply_now=true always carries address_note — the standing instruction on how to address the user (呼びかけ・二人称の使い方), for every profile regardless of its call_user_as / second_person settings; it is a handover note only and changes no stored profile data. CR-24: the request also accepts sync_to_chara_chat (the edit form's 「キャラチャットに反映する」 checkbox): when present it becomes the stored data.chara_chat_sync preference (an absent value preserves the stored preference; a payload leaving the data field null likewise), and when true this save additionally queues (or refreshes) exactly one chara_chat_sync generation request for the profile — but only when a receiver app is discovered in this environment under the interop contract (primarily an app publishing the getAvatarReceiverInfo self-introduction, whose protocol response the mediator verifies before pushing; fallback an app publishing all of importCharactersBulk / getImportStates / getImportStatus; no fixed destination); the request payload and the kicked mediator carry the DISCOVERED target slug, and chara_chat_sync_request_id / chara_chat_target_slug in the response report the outcome (both null when off, absent, trashed, or no target found). data.chara_chat_synced_at is write-back-managed (only a completed chara_chat_sync write-back sets it) and survives every payload. CR-28: while the profile has images, image_base.image_ref is not an independent value — after the merge it is re-derived from the effective primary image entry (its blob_key ?? file), so a stale image_ref carried by the payload (e.g. the edit form's load-time value for an image the user has since deleted) cannot survive the save; the profile_apply payload likewise resolves its generation reference from the current primary image (reference_image — uploads carry an openable url alongside the internal blob_key) and carries reference_image_note, which forbids substituting any other image found in the profile and requires a failed write-back when the reference cannot be obtained. F-1: after the save, any still-pending trial_conversation request for the profile has its tone material (structured speech, call_user_as, user_relationship, flavor, tuning) rebuilt in place from the just-saved profile — status unchanged, no new request, processing requests stay frozen; its base_greeting pin (F-4) is preserved. F-3: the request may carry avatar_memory_revision (the revision the edit form loaded); when it is older than the stored revision and the submitted avatar_memory differs from the stored one, the memory change is ignored and the stored memory kept (other fields save as usual) — an intentional clear via allow_clear still applies, and callers sending no revision are unaffected. F-5: with sync_to_chara_chat=false, the profile's still-pending chara_chat_sync requests are deleted (processing ones are untouched). F-6: the save maintains deletion records (data.deletion_records: catchphrases / flavor_labels / flavor_examples) — auto catchphrase items, auto flavor traits, and generated example lines that this save removed are recorded so generation write-backs cannot resurrect them, and manually re-entering the same content releases its record; a trait whose generated examples the user emptied (record present) is no longer auto-re-queued for flavor_examples. F-11: when the save leaves background.video_urls empty, background.video_notes and video_processed_urls are cleared with them (matching the all-links-removed behavior for link_summary). CR-29: the auto link_summary requeue queued by this save carries the standard two-stage fetch instruction (fetch_policy two_stage_text_then_browser + link_fetch_note / fetch_fallback_note, also inside note) — stage 1 is the existing text fetch, stage 2 is a real browser for any URL stage 1 could not read, and a URL may be written back as unreadable only after both stages failed, with both stages' failure details in the reason. The same instruction is carried by every link_summary payload (see createGenerationRequest) and, in its transcript variant, by every video_transcript payload, for every profile. D-1: at the very end of the save (after the F-1 payload refresh, the link re-queue and the video queueing), the preparation guarantee queues exactly one request for any preparation item (link_summary / greeting / video) that derives as pending without an open request; the guarantee is insert-only for requests, but in the video paths it may write the profile row (queueing via the video path, and recording a failure in the no-unprocessed-URLs branch), which can advance updatedAt. D-2: the auto link_summary requeue payload is assembled by the shared buildLinkSummaryPayload (the same builder createGenerationRequest and the guarantee use).",
+      "Partially updates a profile's editable fields, first saving the previous version into its history (latest 20 kept). Fields the payload leaves empty keep their stored values (D-02): images, greeting, link_summary, avatar_memory, candidate_id, summary, background text/links, call_user_as, speech style, and the whole image_base (type, image_ref, and all 14 elements (including 自由記述, the free-text appearance notes) — a default-stub image_base never overwrites a stored one). List a field in allow_clear to clear it intentionally (\"image_base\" / \"elements\" / \"elements:<key>\" / \"image_ref\" address the image base). If background.links were added or changed and are non-empty, a link_summary regeneration request is queued automatically and preparation returns to pending; link_summary_requeued in the response reports whether that happened. CR-03: with apply_now=true the save also queues exactly one immediate-apply request — a profile_apply generation request (payload: image_ref, primary image, name, speech style, call_user_as) when the profile is active, or a normal switch request when it is not; apply_kind/apply_request_id in the response report which. apply_now=false (default) is save-only. CR-04: apply_phrase carries the canned phrase for that request (paste it into chat to trigger it). CR-06: speech carries structured fields (structured.first_person/second_person/catchphrase/memo plus top-level call_user_as and speech.style) with per-field sources (speech.sources: auto/manual/null); values changed through this action become manual and are protected from generation write-backs, empty speech fields keep stored values unless listed in allow_clear (speech_first_person / speech_second_person / speech_catchphrase / speech_memo), and the profile_apply payload includes the merged speech fields (speech / speech_structured / speech_sources). CR-07: background.user_relationship is the optional 「私の扱い」 (what the user is to this character — master, friend, …); it is preserved on empty like the other background fields (allow_clear: \"user_relationship\" clears it intentionally), is carried in the auto link_summary requeue payload and in the profile_apply payload (user_relationship / background_user_relationship), and switch requests expose it on their output for the chat side. CR-08: data.flavor is the フレーバー設定 {level 0-5 (default 3), traits[{id, label, examples[], scenes[], enabled, source auto/manual}]}; traits added/changed through this action become manual (protected from generation write-backs), an empty traits payload keeps the stored flavor unless allow_clear lists \"flavor_traits\", and the profile_apply payload includes the merged flavor (flavor / flavor_level / flavor_traits / flavor_enabled_traits: level + enabled traits only). CR-10: data carries theme_color (#rrggbb) + theme_color_source (auto/manual/default); a manual theme color is never overwritten by automatic acquisition or stub payloads (list \"theme_color\" in allow_clear when the user changed it or returned it to automatic on purpose), and a still-default profile is initialized from its appearance elements on read. CR-14: each flavor trait also carries frequency (0-5 or null; null = follow the global level, a number overrides it for that trait only, same stage meanings as the global bar). Switch output, profile_apply payloads, and generation payloads carry per-trait effective_frequency (frequency ?? level) and frequency_is_custom; a trait with effective_frequency 0 is handed over with 0 explicitly and must be treated like a disabled trait (never shown). Legacy traits parse with frequency null, so existing profiles behave exactly as before. CR-12: each flavor trait carries auto_examples (「例文を自動作成」); when a save leaves any trait with auto_examples on and no examples, a flavor_examples generation request is queued for the profile (an already-open one is refreshed with the current targets instead of duplicated) and its id is returned as flavor_examples_request_id. The request payload carries the target traits (id/label/scenes) plus speech, summary, background summary, and user_relationship as context. CR-17: background carries video_urls (参考動画URL, kept separate from links), video_notes (tone findings from the videos' dialogue), unreadable_videos, and video_processed_urls; video_urls are preserved on empty like links (allow_clear: \"video_urls\" clears them intentionally) and the generation-managed video fields survive stub payloads. When a save leaves any video URL no transcript attempt has covered, exactly one video_transcript generation request is queued or refreshed for the profile and its id is returned as video_transcript_request_id; the profile_apply payload and the auto link_summary requeue carry video_notes as tone reference material. CR-23: video_urls may include YouTube playlist URLs (youtube.com/playlist?list=…); they are stored and queued like any other video URL, and the video_transcript payload flags them (playlist_urls + playlist_note) so the chat side transcribes every video in the list. CR-19: background.portrayal_focus is the optional 「演じる姿・状況」 (a specific portrayal/situation to bias toward — 中学生の時のみ / 闇落ちした状態 / もしものif設定 etc.); it is preserved on empty like user_relationship (allow_clear: \"portrayal_focus\" clears it intentionally). Only when set: generation payloads carry portrayal_focus + portrayal_focus_note (use ONLY the material matching that portrayal/situation; for videos pick the matching chapters/segments; if nothing matches, report that in the write-back instead of filling from other states), and the profile_apply payload carries it with the acting premise (respond in that portrayal/situation). When empty, no portrayal keys or bias instructions appear anywhere and behavior is exactly as before. CR-20: when portrayal_focus actually changes in a save (set, changed, or cleared), re-inference is queued under the new bias — a link_summary request is re-queued when the profile has background links, and a video_transcript request is re-queued with force (already-processed videos included) when it has reference videos; a save that leaves the value unchanged queues neither for this reason. CR-21: background also carries the portrayal check state (portrayal_focus_status: unknown/ok/failed, portrayal_focus_failure_reason, portrayal_focus_checks {link_summary, video_transcript: match/no_match/null}) — it is generation-managed (write-backs and this action's reset are the only writers; payloads cannot set it). When portrayal_focus actually changes, the state resets to unknown with no checks and no reason, and the CR-20 re-queue re-judges it. While the state is failed, the bias is inactive: the profile_apply payload built here carries no portrayal keys, exactly like an unused field. CR-21 addendum: CLEARING portrayal_focus (empty value + allow_clear) counts as a change exactly like setting/editing it — including while the state is failed, the reset and the re-queue (link_summary when links exist, video_transcript with force when videos exist) always fire together, so the full-material write-backs that follow restore link_summary / video_notes to normal content and the failed state/badge clears. CR-21 addendum 2: the set → cleared transition is additionally a repair trigger for avatar_memory — the re-queue payloads fired by that save (link_summary and/or video_transcript) carry the current avatar_memory with avatar_memory_repair: true and an instruction to remove any elements written into the memory because of the removed specification (keeping all other facts) and return the repaired text as the write-back's avatar_memory. A save where portrayal_focus does not actually change fires no re-queue and no memory repair, and profiles that never had a focus are completely unaffected. CR-22: the profile_apply payload queued with apply_now=true always carries address_note — the standing instruction on how to address the user (呼びかけ・二人称の使い方), for every profile regardless of its call_user_as / second_person settings; it is a handover note only and changes no stored profile data. CR-24: the request also accepts sync_to_chara_chat (the edit form's 「キャラチャットに反映する」 checkbox): when present it becomes the stored data.chara_chat_sync preference (an absent value preserves the stored preference; a payload leaving the data field null likewise), and when true this save additionally queues (or refreshes) exactly one chara_chat_sync generation request for the profile — but only when a receiver app is discovered in this environment under the interop contract (primarily an app publishing the getAvatarReceiverInfo self-introduction, whose protocol response the mediator verifies before pushing; fallback an app publishing all of importCharactersBulk / getImportStates / getImportStatus; no fixed destination); the request payload and the kicked mediator carry the DISCOVERED target slug, and chara_chat_sync_request_id / chara_chat_target_slug in the response report the outcome (both null when off, absent, trashed, or no target found). data.chara_chat_synced_at is write-back-managed (only a completed chara_chat_sync write-back sets it) and survives every payload. CR-28: while the profile has images, image_base.image_ref is not an independent value — after the merge it is re-derived from the effective primary image entry (its blob_key ?? file), so a stale image_ref carried by the payload (e.g. the edit form's load-time value for an image the user has since deleted) cannot survive the save; the profile_apply payload likewise resolves its generation reference from the current primary image (reference_image — uploads carry an openable url alongside the internal blob_key) and carries reference_image_note, which forbids substituting any other image found in the profile and requires a failed write-back when the reference cannot be obtained. F-1: after the save, any still-pending trial_conversation request for the profile has its tone material (structured speech, call_user_as, user_relationship, flavor, tuning) rebuilt in place from the just-saved profile — status unchanged, no new request, processing requests stay frozen; its base_greeting pin (F-4) is preserved. F-3: the request may carry avatar_memory_revision (the revision the edit form loaded); when it is older than the stored revision and the submitted avatar_memory differs from the stored one, the memory change is ignored and the stored memory kept (other fields save as usual) — an intentional clear via allow_clear still applies, and callers sending no revision are unaffected. F-5: with sync_to_chara_chat=false, the profile's still-pending chara_chat_sync requests are deleted (processing ones are untouched). F-6: the save maintains deletion records (data.deletion_records: catchphrases / flavor_labels / flavor_examples) — auto catchphrase items, auto flavor traits, and generated example lines that this save removed are recorded so generation write-backs cannot resurrect them, and manually re-entering the same content releases its record; a trait whose generated examples the user emptied (record present) is no longer auto-re-queued for flavor_examples. F-11: when the save leaves background.video_urls empty, background.video_notes and video_processed_urls are cleared with them (matching the all-links-removed behavior for link_summary). CR-29: the auto link_summary requeue queued by this save carries the standard two-stage fetch instruction (fetch_policy two_stage_text_then_browser + link_fetch_note / fetch_fallback_note, also inside note) — stage 1 is the existing text fetch, stage 2 is a real browser for any URL stage 1 could not read, and a URL may be written back as unreadable only after both stages failed, with both stages' failure details in the reason. The same instruction is carried by every link_summary payload (see createGenerationRequest) and, in its transcript variant, by every video_transcript payload, for every profile. D-1: at the very end of the save (after the F-1 payload refresh, the link re-queue and the video queueing), the preparation guarantee queues exactly one request for any preparation item (link_summary / greeting / video) that derives as pending without an open request; the guarantee is insert-only for requests, but in the video paths it may write the profile row (queueing via the video path, and recording a failure in the no-unprocessed-URLs branch), which can advance updatedAt. D-2: the auto link_summary requeue payload is assembled by the shared buildLinkSummaryPayload (the same builder createGenerationRequest and the guarantee use). CR-32: when the save actually changes background.text （人物設定） to a non-empty value, exactly one trial_conversation regeneration request is queued so the auto-input fields （口調・挨拶文・フレーバー） are re-inferred from the updated text instead of staying stale — an already-open trial_conversation request is refreshed in place with the new payload instead of duplicated. The payload carries regenerate_from_background: true, the updated text (background / background_text), the re-inference instruction in note (memo/style rewritten from scratch, not integrated with the old tone), and base_greeting pinned to the current greeting (F-4). background_regen_request_id / background_regen_phrase in the response report the queued request and its canned phrase (both null when the text did not change, was cleared to empty, or the profile is trashed). The preparation derivation is unchanged: a greeting already on file stays done while the regeneration waits.",
     request: z.object({
       id: z.string().min(1),
       name: z.string().trim().min(1).max(100),
@@ -4595,6 +5324,13 @@ export const Actions = {
       // the checkbox was off/absent or no import target was found).
       chara_chat_sync_request_id: z.string().nullable(),
       chara_chat_target_slug: z.string().nullable(),
+      // CR-32: id of the trial_conversation regeneration request this
+      // save queued or refreshed because background.text actually
+      // changed to a non-empty value, and its canned phrase (both null
+      // when the text did not change, was cleared, or the profile is
+      // trashed).
+      background_regen_request_id: z.string().nullable(),
+      background_regen_phrase: z.string().nullable(),
     }),
     privileged: [privileged.findProfileImportTarget, privileged.makeThumbnail, privileged.makeHandoverVariant],
     async handler(
@@ -4610,6 +5346,8 @@ export const Actions = {
       apply_phrase: string | null;
       chara_chat_sync_request_id: string | null;
       chara_chat_target_slug: string | null;
+      background_regen_request_id: string | null;
+      background_regen_phrase: string | null;
     }> {
       const db = ctx.db<typeof schema>();
       const row = await getRow(ctx, args.id);
@@ -4821,6 +5559,15 @@ export const Actions = {
           },
         };
       }
+      // CR-32: the 人物設定 text actually changed in this save and the
+      // new value is non-empty — compared AFTER the preserve-on-empty
+      // merge, so a payload that left the text empty (keeping the
+      // stored one) does not count, and clearing the text to empty
+      // queues nothing. The regeneration request itself is queued
+      // after the save, below.
+      const backgroundTextChanged =
+        before.background.text !== merged.background.text &&
+        merged.background.text.trim().length > 0;
       const requeue =
         (linksChanged || portrayalChanged) && newLinks.length > 0;
       const dataIn: ProfileData = requeue
@@ -4852,6 +5599,25 @@ export const Actions = {
       // tone instead of the queue-time one. Status untouched, no new
       // request, processing requests stay frozen.
       await refreshPendingTrialPayloads(ctx, args.id, clean);
+      // CR-32: a save that actually changed background.text to a
+      // non-empty value queues exactly one trial_conversation
+      // regeneration request (regenerate_from_background marker) so
+      // the auto-input fields （口調・挨拶文・フレーバー） are re-inferred
+      // from the updated text; an already-open trial request is
+      // refreshed in place with the new payload instead of duplicated.
+      // Runs after the F-1 refresh so the regeneration payload (built
+      // from the just-saved profile) is the final word. Trashed
+      // profiles get none, like the other queue paths. The
+      // preparation state is untouched.
+      let backgroundRegenRequestId: string | null = null;
+      if (backgroundTextChanged && !row.deletedAt) {
+        backgroundRegenRequestId = await queueBackgroundRegenRequest(
+          ctx,
+          args.id,
+          args.name,
+          clean,
+        );
+      }
       // F-5 (TC-25b): saving with the chara-chat sync OFF cancels the
       // profile's still-PENDING chara_chat_sync requests — an already
       // queued reflection must not go through after the user turned
@@ -4957,6 +5723,10 @@ export const Actions = {
               // plus the no-substitution contract.
               reference_image: reference,
               reference_image_note: reference ? REFERENCE_IMAGE_NOTE : null,
+              // 画像登録の必須化: a generated image must be registered
+              // on the profile too, or the card shows nothing.
+              profile_id: args.id,
+              image_registration_note: SWITCH_IMAGE_REGISTRATION_NOTE,
               speech_style: clean.speech.style,
               speech_tuning: clean.speech.tuning,
               call_user_as: clean.call_user_as,
@@ -5000,6 +5770,7 @@ export const Actions = {
               summary: clean.summary,
               note:
                 "アクティブなプロファイルの更新を即時反映してください。口調・名前・呼び方は即時適用し、画像が変わっていれば候補生成→ユーザー選択→セットまで行ってください。user_relationship（私の扱い）が指定されている場合は、切り替え後のユーザーへの接し方（距離感・態度）の基準としてそれを正としてください。未指定（null）の場合は背景や呼び方から自然に推定される扱いのままで構いません。video_notes（参考動画の台詞から読み取れた口調の特徴）がある場合は、口調の参考資料として併せて使ってください。flavor（フレーバー設定）がある場合は、各項目の実効頻度（effective_frequency = 項目の frequency ?? 全体の level）に従って応答にキャラクターらしいフレーバーを出してください（実効0=その項目は出さない、1〜2=ここぞの場面だけ、3=節目に自然に、4〜5=頻繁に）。全体の level だけで判断せず、項目ごとの effective_frequency を優先してください。書き戻しは candidate_id と image_ref のみです。" +
+                ` ${SWITCH_IMAGE_REGISTRATION_NOTE}` +
                 (reference ? ` ${REFERENCE_IMAGE_NOTE}` : "") +
                 (portrayalEffectiveValue(clean)
                   ? ` ${portrayalActingNote(portrayalEffectiveValue(clean) as string)}`
@@ -5076,6 +5847,13 @@ export const Actions = {
               : null,
         chara_chat_sync_request_id: charaSyncRequestId,
         chara_chat_target_slug: charaTargetSlug,
+        // CR-32: the regeneration request queued/refreshed by this
+        // save (null when background.text did not change to a
+        // non-empty value) and its canned phrase.
+        background_regen_request_id: backgroundRegenRequestId,
+        background_regen_phrase: backgroundRegenRequestId
+          ? backgroundRegenPhrase(args.name, backgroundRegenRequestId)
+          : null,
       };
     },
   }),
@@ -5174,11 +5952,16 @@ export const Actions = {
         ctx,
         deleted.map((r) => r.id),
       );
+      const generatedRefsByProfile = await generatedImageRefsByProfile(
+        ctx,
+        deleted.map((r) => r.id),
+      );
       const profiles = await Promise.all(
         deleted.map((r) =>
           toProfileOut(ctx, r, {
             counts: countsByProfile.get(r.id) ?? ZERO_PENDING_COUNTS,
             catInfo: catInfoByProfile.get(r.id),
+            generatedRefs: generatedRefsByProfile.get(r.id) ?? new Set<string>(),
           }),
         ),
       );
@@ -5542,7 +6325,7 @@ export const Actions = {
 
   requestSwitch: defineAction({
     description:
-      "Creates a pending switch request for a profile (one tap, no confirmation). Returns the request id and the canned phrase to send in chat so the agent applies the switch. The request output also carries the profile's 「私の扱い」 (background.user_relationship, CR-07) as the basis for how to treat the user after the switch, its merged flavor setting (CR-08: level + enabled traits), and video_notes (CR-17: tone findings from the reference videos' dialogue) in listPendingSwitchRequests output. CR-19: the output also carries portrayal_focus + portrayal_focus_note (「演じる姿・状況」) — both null when the profile does not use the field (no bias, act as before); when set, act in that portrayal/situation after the switch. CR-21: both are also null while the profile's portrayal check state is failed (the specification could not be honored by its source material) — a failed bias is inactive, so act with no bias. CR-22: the output also always carries address_note — the standing instruction on how to address the user (呼びかけ・二人称の使い方: use call_user_as at a natural position when set; second-person pronouns only as subject/object when needed, never appended at the end of a sentence; when in doubt, omit) — present for every profile regardless of its call_user_as / second_person settings. CR-28: the output also carries reference_image — the generation reference resolved from the target profile's current primary image (uploads carry an openable url; the bare blob_key is an internal storage key) — plus reference_image_note, the no-substitution contract (never use another image found in the profile as the reference; write back failed when the reference cannot be obtained). Both are null when the profile has no image.",
+      "Creates a pending switch request for a profile (one tap, no confirmation). Returns the request id and the canned phrase to send in chat so the agent applies the switch. The request output also carries the profile's 「私の扱い」 (background.user_relationship, CR-07) as the basis for how to treat the user after the switch, its merged flavor setting (CR-08: level + enabled traits), and video_notes (CR-17: tone findings from the reference videos' dialogue) in listPendingSwitchRequests output. CR-19: the output also carries portrayal_focus + portrayal_focus_note (「演じる姿・状況」) — both null when the profile does not use the field (no bias, act as before); when set, act in that portrayal/situation after the switch. CR-21: both are also null while the profile's portrayal check state is failed (the specification could not be honored by its source material) — a failed bias is inactive, so act with no bias. CR-22: the output also always carries address_note — the standing instruction on how to address the user (呼びかけ・二人称の使い方: use call_user_as at a natural position when set; second-person pronouns only as subject/object when needed, never appended at the end of a sentence; when in doubt, omit) — present for every profile regardless of its call_user_as / second_person settings. CR-28: the output also carries reference_image — the generation reference resolved from the target profile's current primary image (uploads carry an openable url; the bare blob_key is an internal storage key) — plus reference_image_note, the no-substitution contract (never use another image found in the profile as the reference; write back failed when the reference cannot be obtained). Both are null when the profile has no image. The output also always carries image_registration_note: when the switch generates a new image (element specification etc.), that image must also be registered on the profile via uploadImage (make_primary: true) — setting the avatar alone leaves the list card with no image.",
     request: z.object({ profile_id: z.string().min(1) }),
     response: z.object({
       request_id: z.string(),
@@ -5580,7 +6363,7 @@ export const Actions = {
 
   listPendingSwitchRequests: defineAction({
     description:
-      "Lists switch requests still waiting for the chat-side agent (pending or processing), oldest first. F-8: requests whose target profile is in the trash (deleted_at set) are NOT listed — the request rows are kept untouched and reappear when the profile is restored.",
+      "Lists switch requests still waiting for the chat-side agent (pending or processing), oldest first. F-8: requests whose target profile is in the trash (deleted_at set) are NOT listed — the request rows are kept untouched and reappear when the profile is restored. Each request carries image_registration_note: an image generated for the switch must also be registered on the profile (uploadImage, make_primary: true) or the list card shows no image.",
     request: z.object({}),
     response: z.object({ requests: z.array(switchRequestOut) }),
     async handler(ctx) {
@@ -5742,7 +6525,7 @@ export const Actions = {
 
   createGenerationRequest: defineAction({
     description:
-      "Queues a request for the chat-side agent: image_generation, link_summary, trial_conversation, profile_apply (CR-03: apply an edit to the active avatar right away; normally created by updateProfile with apply_now=true), or flavor_examples (CR-12: invent example lines for flavor traits whose auto_examples flag is on and whose examples are empty — normally queued automatically by createProfile/updateProfile; when created through this action for a profile, the payload is rebuilt server-side from the profile's current targets and context, and an already-open flavor_examples request for that profile is refreshed instead of duplicated). Payload is a JSON string describing what to generate. For profile_apply the response also carries the canned phrase (CR-04) to paste into chat as the trigger. CR-06: link_summary / trial_conversation payloads are enriched server-side with the profile's merged speech fields (speech / speech_structured), their sources (speech_sources), and manual_speech_fields — infer the non-manual speech fields from the background links/name and return them in the write-back result. CR-07: those payloads also carry user_relationship (「私の扱い」) with a note to follow it in greeting/tone generation when set; it is the user's own specification and must never be changed by a write-back. CR-08: those payloads also carry the flavor setting (flavor: level + enabled traits; flavor_traits: all stored traits; manual_flavor_traits: the protected manual ones) — infer flavor traits from the background links/name and return them in the write-back result as flavor_traits [{label, examples[], scenes[], enabled}]; never change manual traits or the level. video_transcript (CR-17: fetch the transcripts of the profile's 参考動画URL and mine the dialogue for tone — normally queued automatically by createProfile/updateProfile when an unprocessed video URL exists; when created through this action the payload is rebuilt server-side from the profile's current video URLs and context with force, and an already-open video_transcript request is refreshed instead of duplicated). CR-23: a YouTube playlist URL (youtube.com/playlist?list=…) among the video URLs is flagged in the payload as playlist_urls with a playlist_note — the chat side expands the list and fetches the transcript of every video in it, mining the whole list's dialogue together into one video_notes; per-video failures are reported in unreadable_videos as 「{playlist URL} 内の {video URL}（reason）」 so they stay tied to the playlist entry, and the playlist URL itself is marked attempted like any other video URL. CR-17: link_summary / trial_conversation payloads also carry video_notes (background.video_notes — tone findings from the reference videos' dialogue) as tone reference material. CR-19: when the profile's 「演じる姿・状況」 (background.portrayal_focus) is set, payloads additionally carry portrayal_focus + portrayal_focus_note — for link_summary / flavor_examples / video_transcript / image_generation, use ONLY the source material matching that portrayal/situation (for videos, the matching chapters/segments) and report back (portrayal_focus_no_match) instead of filling from other periods/states when nothing matches; for trial_conversation, respond in that portrayal/situation. When portrayal_focus is empty, no portrayal keys are added at all. CR-20: link_summary payloads state the unified speech/flavor merge rules in their notes (speech_note / speech_merge_note / note, flavor_note) — speech write-backs merge like CR-18 video write-backs (catchphrase union, first/second person fill-only, memo/style as integrated text) and flavor write-backs merge into existing auto traits instead of replacing them; video_transcript payloads carry the current flavor (flavor / flavor_traits with auto/manual distinction, manual_flavor_traits, flavor_note) and their results may carry flavor_traits. CR-21: the portrayal notes (portrayal_focus_note) now state the fall-back contract — when no source material matches the specified portrayal/situation, ignore the bias and build the summary/tone from ALL material as usual (never replace the summary or notes with a 'no material' text), and report the miss in the result as portrayal_focus_no_match: true with portrayal_focus_no_match_reason (a reason sentence). While a profile's portrayal check state is failed, its bias is inactive and NO portrayal keys are added to any payload (generation, trial, image) — the payload is exactly the one an unused-field profile gets. CR-22: trial_conversation payloads (acting) are enriched server-side with address_note — the standing instruction on how to address the user (呼びかけ・二人称の使い方) — for every profile regardless of its call_user_as / second_person settings, and a profile_apply payload created through this action gains it too; the generation kinds (link_summary / video_transcript / flavor_examples / image_generation) never carry it. CR-24: kind chara_chat_sync reflects one profile into the chara-chat app — normally queued automatically by createProfile/updateProfile when the form's 「キャラチャットに反映する」 checkbox is on; when created through this action the target is re-discovered server-side under the interop contract (primarily an app publishing the getAvatarReceiverInfo self-introduction; fallback an app publishing all of importCharactersBulk / getImportStates / getImportStatus), the payload is rebuilt with the discovered target slug, an already-open request for the profile is refreshed instead of duplicated, and the mediator is kicked; it errors when no receiver exists in this environment. For link_summary / trial_conversation, an already-open request of the same kind for the profile is likewise refreshed with the new payload instead of duplicated (image_generation / profile_apply always create a fresh request). CR-28: profile_apply and image_generation payloads for a profile are enriched server-side with reference_image — the generation reference resolved from the profile's current primary image (uploads carry an openable url alongside the internal blob_key) — and reference_image_note (never substitute another image found in the profile; fail the write-back when the reference cannot be obtained); a profile_apply payload's image_ref is replaced by the resolved reference value when one exists. F-4: trial_conversation payloads are enriched with base_greeting — the profile's greeting at queue time; the write-back compares it against the current greeting and never overwrites a greeting the user edited in the meantime (refreshing an already-pending request keeps its original base_greeting). F-10: link_summary / trial_conversation payloads also carry structured_priority_note — when the structured speech fields and the free-text tone memo disagree, the structured fields win. CR-29: link_summary payloads are enriched server-side with the standard two-stage fetch instruction (fetch_policy: two_stage_text_then_browser, link_fetch_note / fetch_fallback_note, and the same text inside note) — stage 1 is the existing text fetch and stage 2 is a real browser for any URL stage 1 could not read (network/DNS/connection failure, HTTP error, empty or JS-gated body); a URL may be returned in unreadable_links only after BOTH stages failed, with both stages' failure details in the recorded reason. Trial_conversation payloads carry the same fetch fields (their greeting/tone inference reads the same background links), link_summary requests without a profile carry them too, and video_transcript payloads carry the transcript variant (fetch_fallback_note / video_fetch_note) with the same both-stages rule for unreadable_videos. This applies to every profile as the standard read, not to any single profile.",
+      "Queues a request for the chat-side agent: image_generation, link_summary, trial_conversation, profile_apply (CR-03: apply an edit to the active avatar right away; normally created by updateProfile with apply_now=true), or flavor_examples (CR-12: invent example lines for flavor traits whose auto_examples flag is on and whose examples are empty — normally queued automatically by createProfile/updateProfile; when created through this action for a profile, the payload is rebuilt server-side from the profile's current targets and context, and an already-open flavor_examples request for that profile is refreshed instead of duplicated). Payload is a JSON string describing what to generate. For profile_apply and image_generation the response also carries the canned phrase (CR-04) to paste into chat as the trigger (the image_generation payload's elements include 自由記述, the free-text appearance notes, when set). CR-06: link_summary / trial_conversation payloads are enriched server-side with the profile's merged speech fields (speech / speech_structured), their sources (speech_sources), and manual_speech_fields — infer the non-manual speech fields from the background links/name and return them in the write-back result. CR-07: those payloads also carry user_relationship (「私の扱い」) with a note to follow it in greeting/tone generation when set; it is the user's own specification and must never be changed by a write-back. CR-08: those payloads also carry the flavor setting (flavor: level + enabled traits; flavor_traits: all stored traits; manual_flavor_traits: the protected manual ones) — infer flavor traits from the background links/name and return them in the write-back result as flavor_traits [{label, examples[], scenes[], enabled}]; never change manual traits or the level. video_transcript (CR-17: fetch the transcripts of the profile's 参考動画URL and mine the dialogue for tone — normally queued automatically by createProfile/updateProfile when an unprocessed video URL exists; when created through this action the payload is rebuilt server-side from the profile's current video URLs and context with force, and an already-open video_transcript request is refreshed instead of duplicated). CR-23: a YouTube playlist URL (youtube.com/playlist?list=…) among the video URLs is flagged in the payload as playlist_urls with a playlist_note — the chat side expands the list and fetches the transcript of every video in it, mining the whole list's dialogue together into one video_notes; per-video failures are reported in unreadable_videos as 「{playlist URL} 内の {video URL}（reason）」 so they stay tied to the playlist entry, and the playlist URL itself is marked attempted like any other video URL. CR-17: link_summary / trial_conversation payloads also carry video_notes (background.video_notes — tone findings from the reference videos' dialogue) as tone reference material. CR-19: when the profile's 「演じる姿・状況」 (background.portrayal_focus) is set, payloads additionally carry portrayal_focus + portrayal_focus_note — for link_summary / flavor_examples / video_transcript / image_generation, use ONLY the source material matching that portrayal/situation (for videos, the matching chapters/segments) and report back (portrayal_focus_no_match) instead of filling from other periods/states when nothing matches; for trial_conversation, respond in that portrayal/situation. When portrayal_focus is empty, no portrayal keys are added at all. CR-20: link_summary payloads state the unified speech/flavor merge rules in their notes (speech_note / speech_merge_note / note, flavor_note) — speech write-backs merge like CR-18 video write-backs (catchphrase union, first/second person fill-only, memo/style as integrated text) and flavor write-backs merge into existing auto traits instead of replacing them; video_transcript payloads carry the current flavor (flavor / flavor_traits with auto/manual distinction, manual_flavor_traits, flavor_note) and their results may carry flavor_traits. CR-21: the portrayal notes (portrayal_focus_note) now state the fall-back contract — when no source material matches the specified portrayal/situation, ignore the bias and build the summary/tone from ALL material as usual (never replace the summary or notes with a 'no material' text), and report the miss in the result as portrayal_focus_no_match: true with portrayal_focus_no_match_reason (a reason sentence). While a profile's portrayal check state is failed, its bias is inactive and NO portrayal keys are added to any payload (generation, trial, image) — the payload is exactly the one an unused-field profile gets. CR-22: trial_conversation payloads (acting) are enriched server-side with address_note — the standing instruction on how to address the user (呼びかけ・二人称の使い方) — for every profile regardless of its call_user_as / second_person settings, and a profile_apply payload created through this action gains it too; the generation kinds (link_summary / video_transcript / flavor_examples / image_generation) never carry it. CR-24: kind chara_chat_sync reflects one profile into the chara-chat app — normally queued automatically by createProfile/updateProfile when the form's 「キャラチャットに反映する」 checkbox is on; when created through this action the target is re-discovered server-side under the interop contract (primarily an app publishing the getAvatarReceiverInfo self-introduction; fallback an app publishing all of importCharactersBulk / getImportStates / getImportStatus), the payload is rebuilt with the discovered target slug, an already-open request for the profile is refreshed instead of duplicated, and the mediator is kicked; it errors when no receiver exists in this environment. For link_summary / trial_conversation, an already-open request of the same kind for the profile is likewise refreshed with the new payload instead of duplicated (image_generation / profile_apply always create a fresh request). CR-28: profile_apply and image_generation payloads for a profile are enriched server-side with reference_image — the generation reference resolved from the profile's current primary image (uploads carry an openable url alongside the internal blob_key) — and reference_image_note (never substitute another image found in the profile; fail the write-back when the reference cannot be obtained); a profile_apply payload's image_ref is replaced by the resolved reference value when one exists. F-4: trial_conversation payloads are enriched with base_greeting — the profile's greeting at queue time; the write-back compares it against the current greeting and never overwrites a greeting the user edited in the meantime (refreshing an already-pending request keeps its original base_greeting). F-10: link_summary / trial_conversation payloads also carry structured_priority_note — when the structured speech fields and the free-text tone memo disagree, the structured fields win. CR-29: link_summary payloads are enriched server-side with the standard two-stage fetch instruction (fetch_policy: two_stage_text_then_browser, link_fetch_note / fetch_fallback_note, and the same text inside note) — stage 1 is the existing text fetch and stage 2 is a real browser for any URL stage 1 could not read (network/DNS/connection failure, HTTP error, empty or JS-gated body); a URL may be returned in unreadable_links only after BOTH stages failed, with both stages' failure details in the recorded reason. Trial_conversation payloads carry the same fetch fields (their greeting/tone inference reads the same background links), link_summary requests without a profile carry them too, and video_transcript payloads carry the transcript variant (fetch_fallback_note / video_fetch_note) with the same both-stages rule for unreadable_videos. This applies to every profile as the standard read, not to any single profile. 画像登録の必須化: every image_generation and profile_apply payload also carries image_registration_note (and profile_id) — a generated image must be REGISTERED on the profile before the completion write-back (uploadImage with make_primary: true, then include its blob_key/file in the result; or include data_base64 + mime_type in the result for a small image), because an unregistered image never appears on the list card and an image_generation completion without a registrable image is recorded as a failure. The registered image always becomes the primary image, replacing the previous one on the card.",
     request: z.object({
       profile_id: z.string().min(1).nullable().default(null),
       kind: z.enum([
@@ -5936,6 +6719,26 @@ export const Actions = {
           if (touched) payload = JSON.stringify(obj);
         }
       }
+      // 画像登録の必須化: EVERY image_generation / profile_apply
+      // payload carries the registration instruction, added here
+      // server-side so client-built payloads (create flow, 「画像を
+      // 再生成」 button, retry) and reference-less requests carry it
+      // exactly like enriched ones. profile_id rides along so the
+      // chat side can call uploadImage for the right profile.
+      if (
+        args.kind === "image_generation" ||
+        args.kind === "profile_apply"
+      ) {
+        const obj: Record<string, unknown> = parsePayloadObject(payload);
+        if (args.profile_id) obj.profile_id = args.profile_id;
+        withImageRegistrationNote(
+          obj,
+          args.kind === "image_generation"
+            ? IMAGE_REGISTRATION_NOTE
+            : SWITCH_IMAGE_REGISTRATION_NOTE,
+        );
+        payload = JSON.stringify(obj);
+      }
       // CR-29: a link_summary request without a profile (no enrichment
       // above) still carries the standard two-stage fetch instruction —
       // the fallback is a property of the kind, not of one profile.
@@ -6004,16 +6807,18 @@ export const Actions = {
       return {
         request_id: id,
         phrase:
-          args.kind === "profile_apply" && profileName
+          profileName && args.kind === "profile_apply"
             ? applyPhrase(profileName, id)
-            : null,
+            : profileName && args.kind === "image_generation"
+              ? imageGenerationPhrase(profileName, id)
+              : null,
       };
     },
   }),
 
   listGenerationRequests: defineAction({
     description:
-      "Lists generation requests, optionally only open ones or only those for one profile, newest first. F-2: a profile_apply request's payload is returned with reference_image / image_ref resolved at READ time from the profile's current primary image (the same resolution switch requests use) — every other payload field stays frozen at creation, and the stored payload is never rewritten. F-14: OPEN requests (pending or processing) whose target profile is in the trash are NOT listed — the same rule F-8 applies to switch requests — so a trashed profile's queued work never looks processable; the request rows are kept untouched and reappear when the profile is restored, and closed (completed / failed) requests stay listed as history.",
+      "Lists generation requests, optionally only open ones or only those for one profile, newest first. F-2: a profile_apply request's payload is returned with reference_image / image_ref resolved at READ time from the profile's current primary image (the same resolution switch requests use) — every other payload field stays frozen at creation, and the stored payload is never rewritten. F-14: OPEN requests (pending or processing) whose target profile is in the trash are NOT listed — the same rule F-8 applies to switch requests — so a trashed profile's queued work never looks processable; the request rows are kept untouched and reappear when the profile is restored, and closed (completed / failed) requests stay listed as history. image_generation / profile_apply payloads are returned with image_registration_note attached at read time when the stored payload predates it (a generated image must be registered on the profile before the completion write-back, or the card shows nothing and the completion is recorded as a failure).",
     request: z.object({
       only_open: z.boolean().default(false),
       profile_id: z.string().min(1).nullable().default(null),
@@ -6074,7 +6879,7 @@ export const Actions = {
 
   completeGenerationRequest: defineAction({
     description:
-      "Writes back a generation request result, field-scoped to the request kind (other profile fields and edits made in the meantime are preserved, D-02/R-12). For link_summary, result JSON {summary, unreadable_links} is applied; for image_generation, result JSON {file, blob_key, source} is appended to the images; for trial_conversation the greeting text is stored. CR-06: link_summary / trial_conversation results may also carry structured speech fields — flat keys (first_person, second_person, call_user_as, catchphrase, memo, style) or a nested speech/speech_structured object — which are stored as auto-generated values; fields the user set manually (speech.sources = manual) are never overwritten. CR-08: those results may also carry flavor traits (flavor_traits, flavor.traits, or traits: [{label, examples[], scenes[], enabled}]). CR-20: flavor write-backs MERGE into the existing auto traits instead of replacing them — a trait whose label matches an existing auto trait is updated on top of it (examples union-merged; scenes/enabled/frequency keep the stored values), a new label is added as a new auto trait, and auto traits absent from the write-back are kept; manual flavor traits are kept exactly and the flavor level never changes. For profile_apply (CR-03), result JSON may carry only {candidate_id, image_ref} (image_ref also accepted as image_base.image_ref) — those two fields alone are written back and everything else is preserved; a failed profile_apply touches no profile field. CR-12: for flavor_examples, the result carries example lines per trait — {examples_by_trait: {<trait id>: [lines]}} (flavor_examples in the same shape, or a traits-style array, are also accepted) — and each line set is stored on its trait ONLY if that trait still has no examples (examples the user typed in the meantime win and are never overwritten); a failed flavor_examples touches no profile field and no preparation item. A link_summary / trial_conversation write-back that creates auto flavor traits with auto_examples on and no examples queues a flavor_examples request for them. On failed (other kinds), only that kind's preparation item flips to failed and the reason is stored on the profile (preparation_errors) so the UI can show it with a retry path (D-03). CR-17: for video_transcript, the result is {video_notes, catchphrases[], unreadable_videos[]} — video_notes is stored on background.video_notes, catchphrases and any other speech fields in the result are applied as auto tone material (manual speech fields are never overwritten, CR-06 rule), unreadable_videos are recorded on the profile, and every current video URL is marked attempted (video_processed_urls). CR-20: link_summary / trial_conversation speech write-backs follow the same merge rules as video_transcript (see CR-18 below), and video_transcript results may also carry flavor_traits, applied with the CR-20 flavor merge. CR-18: video_transcript speech write-backs MERGE with existing auto fields instead of replacing them — catchphrase is union-merged (stored items kept, new candidates appended, deduplicated, joined with '／'), first_person / second_person are filled only when currently unset (an existing value is never overwritten), and memo / style in the result are treated as text already integrated with the existing tone (the request payload's note instructs the chat side to return them that way) and applied to the auto field as returned. A completed batch where every video was unreadable and no notes were produced flips the video preparation item to failed with the unreadable list as the reason; a failed video_transcript flips only the video item to failed with the reason — in both cases the profile itself and all other fields stay untouched and the profile remains usable. Write-backs for trashed profiles are recorded on the request only. CR-21: completed link_summary / video_transcript write-backs also record a portrayal verdict against the profile's current portrayal_focus (background.portrayal_focus_checks): result portrayal_focus_no_match: true (with portrayal_focus_no_match_reason) records a no_match for that kind; otherwise a completed link_summary records a match, and a video_transcript records a match when it produced video_notes (an all-unreadable batch with no notes records nothing unless the flag is present). The derived background.portrayal_focus_status is ok when any recorded check matched, failed when at least one check completed and all recorded checks are no_match (the latest reason is kept in portrayal_focus_failure_reason), and unknown otherwise. The verdict never alters content: a no-match write-back's summary/video_notes are stored exactly as returned (under the CR-21 contract they are built from all material), and the preparation state is untouched — a failed bias does not make the profile 要対応 and it stays ready/usable. While failed, the bias is inactive for switch output and every payload until a later check records a match. CR-21 addendum guard: when a result carries portrayal_focus_no_match, a summary / video_notes field that is missing — or that is just the bare 'no matching material' notice sentence — never overwrites the stored link_summary / video_notes; the stored full content is kept (only the verdict is recorded). CR-21 addendum 2: for link_summary / video_transcript requests whose payload carries the avatar_memory_repair marker (queued by updateProfile when portrayal_focus was removed), a completed result that returns a non-empty avatar_memory replaces the stored avatar_memory (the repaired text: specification-derived elements removed, other facts kept); a result without avatar_memory — or with an empty one — leaves the stored memory exactly as it was, and write-backs of non-repair requests never touch avatar_memory at all. CR-24: for chara_chat_sync, a completed write-back only stamps the profile's chara_chat_synced_at (the import itself happened in the target app); a failed one touches no profile field and no preparation item. A write-back for a request that is already completed or failed changes nothing and simply returns ok (idempotent). F-4: a trial_conversation write-back whose request payload carries base_greeting does not overwrite the greeting when the current greeting differs from base_greeting (the user edited it while the request was in flight) — the request still completes and the greeting preparation item resolves from the kept greeting. F-6: write-back merges honor the profile's deletion records — union merges never re-add a recorded catchphrase item or example line, a flavor trait whose label is recorded is never resurrected, and flavor_examples lines recorded as deleted are filtered out. F-3: a write-back that changes avatar_memory (the CR-21 repair path) advances data.avatar_memory_revision. D-4: a completed trial_conversation write-back that leaves the greeting item deriving as pending (no greeting in the write-back and none on file) with no open trial request remaining marks the greeting item failed with the reason 「書き戻しに挨拶文が含まれていませんでした」, judged on the post-write-back state so a user-typed greeting kept by F-4 is never misjudged. CR-RL-01: the same applies to link_summary — a completed link_summary write-back that leaves the link item deriving as pending (no summary in the write-back and none on file) with no open link_summary request remaining marks the link item failed with the reason 「書き戻しに要約が含まれていませんでした」; a write-back that carried a summary leaves the item done as before.",
+      "Writes back a generation request result, field-scoped to the request kind (other profile fields and edits made in the meantime are preserved, D-02/R-12). For link_summary, result JSON {summary, unreadable_links} is applied; for image_generation, the result must carry a registrable image — {data_base64, mime_type} (stored as a blob here; small images only, the result cap applies), {blob_key, file} of an image already registered via uploadImage, {url}, or a file/image_ref confirming an already-registered entry — and the registered image ALWAYS becomes the primary image and is recorded with source \"generated\" — including an entry first registered via uploadImage and confirmed by the write-back (existing images stay in the list; candidate_id is cleared, image_ref synced, thumbnail regenerated), so a regeneration replaces what the list card shows; a completed image_generation write-back with no registrable image (bare file path, candidate id only, empty result) does NOT mark the image item done — the request is recorded as failed with the reason 「書き戻しに画像が含まれていませんでした」 and the image preparation item flips to failed for retry; for trial_conversation the greeting text is stored. CR-06: link_summary / trial_conversation results may also carry structured speech fields — flat keys (first_person, second_person, call_user_as, catchphrase, memo, style) or a nested speech/speech_structured object — which are stored as auto-generated values; fields the user set manually (speech.sources = manual) are never overwritten. CR-08: those results may also carry flavor traits (flavor_traits, flavor.traits, or traits: [{label, examples[], scenes[], enabled}]). CR-20: flavor write-backs MERGE into the existing auto traits instead of replacing them — a trait whose label matches an existing auto trait is updated on top of it (examples union-merged; scenes/enabled/frequency keep the stored values), a new label is added as a new auto trait, and auto traits absent from the write-back are kept; manual flavor traits are kept exactly and the flavor level never changes. For profile_apply (CR-03), result JSON may carry only {candidate_id, image_ref} (image_ref also accepted as image_base.image_ref) — those two fields alone are written back and everything else is preserved; when the result explicitly carries an image (data_base64 / blob_key / url / nested image) it is additionally registered and made primary through the image_generation path; a failed profile_apply touches no profile field. CR-12: for flavor_examples, the result carries example lines per trait — {examples_by_trait: {<trait id>: [lines]}} (flavor_examples in the same shape, or a traits-style array, are also accepted) — and each line set is stored on its trait ONLY if that trait still has no examples (examples the user typed in the meantime win and are never overwritten); a failed flavor_examples touches no profile field and no preparation item. A link_summary / trial_conversation write-back that creates auto flavor traits with auto_examples on and no examples queues a flavor_examples request for them. On failed (other kinds), only that kind's preparation item flips to failed and the reason is stored on the profile (preparation_errors) so the UI can show it with a retry path (D-03). CR-17: for video_transcript, the result is {video_notes, catchphrases[], unreadable_videos[]} — video_notes is stored on background.video_notes, catchphrases and any other speech fields in the result are applied as auto tone material (manual speech fields are never overwritten, CR-06 rule), unreadable_videos are recorded on the profile, and every current video URL is marked attempted (video_processed_urls). CR-20: link_summary / trial_conversation speech write-backs follow the same merge rules as video_transcript (see CR-18 below), and video_transcript results may also carry flavor_traits, applied with the CR-20 flavor merge. CR-18: video_transcript speech write-backs MERGE with existing auto fields instead of replacing them — catchphrase is union-merged (stored items kept, new candidates appended, deduplicated, joined with '／'), first_person / second_person are filled only when currently unset (an existing value is never overwritten), and memo / style in the result are treated as text already integrated with the existing tone (the request payload's note instructs the chat side to return them that way) and applied to the auto field as returned. A completed batch where every video was unreadable and no notes were produced flips the video preparation item to failed with the unreadable list as the reason; a failed video_transcript flips only the video item to failed with the reason — in both cases the profile itself and all other fields stay untouched and the profile remains usable. Write-backs for trashed profiles are recorded on the request only. CR-21: completed link_summary / video_transcript write-backs also record a portrayal verdict against the profile's current portrayal_focus (background.portrayal_focus_checks): result portrayal_focus_no_match: true (with portrayal_focus_no_match_reason) records a no_match for that kind; otherwise a completed link_summary records a match, and a video_transcript records a match when it produced video_notes (an all-unreadable batch with no notes records nothing unless the flag is present). The derived background.portrayal_focus_status is ok when any recorded check matched, failed when at least one check completed and all recorded checks are no_match (the latest reason is kept in portrayal_focus_failure_reason), and unknown otherwise. The verdict never alters content: a no-match write-back's summary/video_notes are stored exactly as returned (under the CR-21 contract they are built from all material), and the preparation state is untouched — a failed bias does not make the profile 要対応 and it stays ready/usable. While failed, the bias is inactive for switch output and every payload until a later check records a match. CR-21 addendum guard: when a result carries portrayal_focus_no_match, a summary / video_notes field that is missing — or that is just the bare 'no matching material' notice sentence — never overwrites the stored link_summary / video_notes; the stored full content is kept (only the verdict is recorded). CR-21 addendum 2: for link_summary / video_transcript requests whose payload carries the avatar_memory_repair marker (queued by updateProfile when portrayal_focus was removed), a completed result that returns a non-empty avatar_memory replaces the stored avatar_memory (the repaired text: specification-derived elements removed, other facts kept); a result without avatar_memory — or with an empty one — leaves the stored memory exactly as it was, and write-backs of non-repair requests never touch avatar_memory at all. CR-24: for chara_chat_sync, a completed write-back only stamps the profile's chara_chat_synced_at (the import itself happened in the target app); a failed one touches no profile field and no preparation item. A write-back for a request that is already completed or failed changes nothing and simply returns ok (idempotent). F-4: a trial_conversation write-back whose request payload carries base_greeting does not overwrite the greeting when the current greeting differs from base_greeting (the user edited it while the request was in flight) — the request still completes and the greeting preparation item resolves from the kept greeting. F-6: write-back merges honor the profile's deletion records — union merges never re-add a recorded catchphrase item or example line, a flavor trait whose label is recorded is never resurrected, and flavor_examples lines recorded as deleted are filtered out. F-3: a write-back that changes avatar_memory (the CR-21 repair path) advances data.avatar_memory_revision. D-4: a completed trial_conversation write-back that leaves the greeting item deriving as pending (no greeting in the write-back and none on file) with no open trial request remaining marks the greeting item failed with the reason 「書き戻しに挨拶文が含まれていませんでした」, judged on the post-write-back state so a user-typed greeting kept by F-4 is never misjudged. CR-RL-01: the same applies to link_summary — a completed link_summary write-back that leaves the link item deriving as pending (no summary in the write-back and none on file) with no open link_summary request remaining marks the link item failed with the reason 「書き戻しに要約が含まれていませんでした」; a write-back that carried a summary leaves the item done as before. CR-32: a trial_conversation write-back whose request payload carries regenerate_from_background: true (queued by updateProfile when background.text changed) applies REPLACEMENT rules instead of the CR-18/CR-20 merge — auto/unset first_person / second_person / call_user_as are overwritten by the new estimate, an auto/unset catchphrase is replaced by the returned set (not union-merged), memo/style are applied as the freshly rewritten text, and the auto flavor traits become exactly the returned set (auto traits absent from the write-back are removed). Manual speech fields and manual flavor traits are never overwritten, F-6 deletion records are still honored, and the flavor level never changes. A write-back without the marker keeps the merge rules exactly as before.",
     request: z.object({
       request_id: z.string().min(1),
       status: z.enum(["processing", "completed", "failed"]),
@@ -6107,6 +6912,13 @@ export const Actions = {
           updatedAt: now,
         })
         .where(eq(schema.generationRequests.id, args.request_id));
+      // 画像登録の必須化: outcome of the image registration below —
+      // drives the request-row conversion (missing image → failed),
+      // the stored-result sanitizing (data_base64 dropped), and the
+      // forced thumbnail regeneration at the end.
+      let imageRegistered = false;
+      let imageWriteBackMissing = false;
+      let sanitizedResult: string | null = null;
       if (req.profileId && (args.status === "completed" || args.status === "failed")) {
         let parsed: Record<string, unknown> = {};
         if (args.result) {
@@ -6121,6 +6933,14 @@ export const Actions = {
         // removal repair (its payload carries the marker) may replace
         // avatar_memory through its write-back.
         const memoryRepairRequested = requestHasMemoryRepair(req.payload);
+        // CR-32: only a trial_conversation request queued as a
+        // 人物設定-text-change regeneration (its payload carries the
+        // regenerate_from_background marker) applies the replacement
+        // rules to its speech/flavor write-back; every other
+        // write-back keeps the CR-18/CR-20 merge rules exactly.
+        const backgroundRegenRequested =
+          req.kind === "trial_conversation" &&
+          requestHasBackgroundRegen(req.payload);
         const prof = await db
           .select()
           .from(schema.profiles)
@@ -6134,8 +6954,36 @@ export const Actions = {
           // live; the image set result comes back as these two fields).
           // Every other field keeps its current stored value, and a
           // failed apply touches nothing on the profile.
+          // 画像登録の必須化: when the result explicitly carries an
+          // image (data_base64 / blob_key / url / a nested image), it
+          // is registered and made primary through the same path as
+          // image_generation, so an apply that generated a new image
+          // also puts it on the card. A result without image fields
+          // keeps the candidate_id / image_ref behavior exactly.
           if (args.status === "completed") {
             const data = parseData(prof[0].data);
+            const carriesImage = [
+              "data_base64",
+              "image_base64",
+              "blob_key",
+              "url",
+              "image_url",
+              "image",
+              "images",
+            ].some((key) => parsed[key] !== undefined && parsed[key] !== null);
+            if (carriesImage) {
+              const reg = await registerGeneratedImage(
+                ctx,
+                req.profileId,
+                data,
+                parsed,
+              );
+              if (reg.ok) {
+                imageRegistered = true;
+                if (reg.via === "data_base64")
+                  sanitizedResult = sanitizedImageResult(parsed, reg.entry);
+              }
+            }
             if (
               typeof parsed.candidate_id === "string" &&
               parsed.candidate_id
@@ -6152,7 +7000,9 @@ export const Actions = {
                 : baseObj && typeof baseObj.image_ref === "string"
                   ? baseObj.image_ref
                   : null;
-            if (refRaw) {
+            // A registered image already synced image_ref to the new
+            // primary — a stale refRaw must not desync it again.
+            if (refRaw && !imageRegistered) {
               data.image_base = {
                 ...data.image_base,
                 type: "image",
@@ -6191,9 +7041,15 @@ export const Actions = {
               // union-merged, first/second person fill only when unset,
               // memo/style are applied as text already integrated with
               // the existing tone. Manual fields stay untouchable.
+              // CR-32: a regenerate_from_background trial write-back
+              // instead REPLACES the auto fields with the new estimate
+              // (see applyRegeneratedAutoSpeechFields) so the tone
+              // follows the updated 人物設定 text.
               const speechUpdates = extractSpeechUpdates(parsed);
               if (Object.keys(speechUpdates).length > 0) {
-                const applied = applyMergedAutoSpeechFields(data, speechUpdates);
+                const applied = backgroundRegenRequested
+                  ? applyRegeneratedAutoSpeechFields(data, speechUpdates)
+                  : applyMergedAutoSpeechFields(data, speechUpdates);
                 data.speech = applied.speech;
                 data.call_user_as = applied.call_user_as;
               }
@@ -6203,9 +7059,16 @@ export const Actions = {
               // applyAutoFlavorTraits); manual traits are kept exactly,
               // auto traits absent from the write-back survive, and the
               // level never changes.
+              // CR-32: a regenerate_from_background trial write-back
+              // instead replaces the auto traits with the returned set
+              // (see applyRegeneratedAutoFlavorTraits).
               const flavorUpdates = extractFlavorTraits(parsed);
               if (flavorUpdates.length > 0) {
-                data.flavor = applyAutoFlavorTraits(data, flavorUpdates).flavor;
+                data.flavor = (
+                  backgroundRegenRequested
+                    ? applyRegeneratedAutoFlavorTraits(data, flavorUpdates)
+                    : applyAutoFlavorTraits(data, flavorUpdates)
+                ).flavor;
               }
             }
             if (req.kind === "link_summary") {
@@ -6260,39 +7123,41 @@ export const Actions = {
               applyAvatarMemoryRepair(data, parsed, memoryRepairRequested);
             }
             if (req.kind === "image_generation") {
-              const file =
-                typeof parsed.file === "string" ? parsed.file : null;
-              const blobKey =
-                typeof parsed.blob_key === "string" ? parsed.blob_key : null;
-              if (file || blobKey) {
-                const first = data.images.length === 0;
-                appendImage(
-                  data,
-                  {
-                    id: newId("im"),
-                    file: file ?? blobKey ?? "",
-                    blob_key: blobKey,
-                    source:
-                      typeof parsed.source === "string"
-                        ? parsed.source
-                        : "generated",
-                  },
-                  first,
-                );
-                data.image_base = {
-                  ...data.image_base,
-                  type: "image",
-                  image_ref: blobKey ?? file ?? data.image_base.image_ref,
-                };
-                // F-7: a generated image that becomes the
-                // representative (the profile's first image) likewise
-                // invalidates a stored candidate_id.
-                if (first) data.candidate_id = null;
+              // 画像登録の必須化: the written-back image is registered
+              // and ALWAYS becomes the primary image — even when the
+              // profile already has images (a regeneration must replace
+              // what the card shows, not queue behind the old primary).
+              // Accepted: data_base64 + mime_type (stored as a blob
+              // here), an uploadImage-registered blob_key, a url, or a
+              // file/image_ref confirming an already-registered entry.
+              // A write-back with no registrable image (bare file path,
+              // candidate id only, empty result, …) is a failure: the
+              // image item is marked failed with the reason below and
+              // the request row is converted to failed after the
+              // profile write, so it can be retried instead of sitting
+              // at 完了 with nothing on the card.
+              const reg = await registerGeneratedImage(
+                ctx,
+                req.profileId,
+                data,
+                parsed,
+              );
+              if (reg.ok) {
+                imageRegistered = true;
+                if (reg.via === "data_base64")
+                  sanitizedResult = sanitizedImageResult(parsed, reg.entry);
                 // CR-10: a generated image may report its dominant
                 // color as theme_color in the result; it becomes the
                 // theme color (auto) unless the user set it manually.
                 if (typeof parsed.theme_color === "string")
                   applyThemeColorCandidate(data, parsed.theme_color);
+              } else {
+                imageWriteBackMissing = true;
+                data.preparation = { ...data.preparation, image: "failed" };
+                data.preparation_errors = {
+                  ...data.preparation_errors,
+                  image: IMAGE_WRITEBACK_MISSING_REASON,
+                };
               }
             }
             if (req.kind === "trial_conversation") {
@@ -6331,11 +7196,14 @@ export const Actions = {
               }
             }
             // Mark only this kind's item done (or none when it no longer
-            // applies) and clear its stored failure reason.
+            // applies) and clear its stored failure reason. A missing-
+            // image write-back keeps its failure instead (see above).
             if (kindKey === "image") {
-              data.preparation.image =
-                data.image_base.type === "none" ? "none" : "done";
-              data.preparation_errors.image = null;
+              if (!imageWriteBackMissing) {
+                data.preparation.image =
+                  data.image_base.type === "none" ? "none" : "done";
+                data.preparation_errors.image = null;
+              }
             } else if (kindKey === "link_summary") {
               data.preparation.link_summary =
                 data.background.links.length === 0 ? "none" : "done";
@@ -6365,9 +7233,14 @@ export const Actions = {
           data.preparation_errors = recomputed.preparation_errors;
           if (args.status === "completed") {
             // The completion itself is authoritative for its own item even
-            // where the content heuristic would demote it (e.g. an image
-            // generation accepted without a file payload).
-            if (kindKey === "image" && data.image_base.type !== "none")
+            // where the content heuristic would demote it — except a
+            // missing-image write-back, whose failure stands (the image
+            // item must not read done when nothing was registered).
+            if (
+              kindKey === "image" &&
+              !imageWriteBackMissing &&
+              data.image_base.type !== "none"
+            )
               data.preparation.image = "done";
             if (kindKey === "link_summary")
               data.preparation.link_summary =
@@ -6698,17 +7571,45 @@ export const Actions = {
           "書き戻しに要約が含まれていませんでした",
         );
       }
+      // 画像登録の必須化: a completed image_generation write-back that
+      // carried no registrable image is recorded as a FAILURE (the
+      // profile's image item already flipped to failed above), with
+      // the reason on the request too, so the request list shows it
+      // and the retry path (a fresh request) is the way forward.
+      if (imageWriteBackMissing) {
+        await db
+          .update(schema.generationRequests)
+          .set({
+            status: "failed",
+            reason: IMAGE_WRITEBACK_MISSING_REASON,
+            updatedAt: now,
+          })
+          .where(eq(schema.generationRequests.id, args.request_id));
+      }
+      // A data_base64 registration drops the bytes from the stored
+      // result (they live in blob storage now; see sanitizedImageResult).
+      if (sanitizedResult !== null) {
+        await db
+          .update(schema.generationRequests)
+          .set({ result: sanitizedResult, updatedAt: now })
+          .where(eq(schema.generationRequests.id, args.request_id));
+      }
       // CR-25: a completed image_generation write-back may have just
       // changed the profile's primary image — pre-generate its
-      // thumbnail now so the list never has to.
+      // thumbnail now so the list never has to. When an image was
+      // registered, the thumbnail is force-regenerated so no stale
+      // cached thumbnail (same-URL re-registration) can keep showing
+      // the old picture on the card.
       if (
-        req.kind === "image_generation" &&
         args.status === "completed" &&
-        req.profileId
+        req.profileId &&
+        (req.kind === "image_generation" || imageRegistered)
       ) {
         const prow = await getRow(ctx, req.profileId).catch(() => null);
         if (prow && !prow.deletedAt)
-          await pregeneratePrimaryThumb(ctx, parseData(prow.data));
+          await pregeneratePrimaryThumb(ctx, parseData(prow.data), {
+            forceThumb: imageRegistered,
+          });
       }
       ctx.invalidateQueries();
       return { ok: true };
@@ -6989,7 +7890,7 @@ export const Actions = {
   // exactly as before.
   exportAllProfiles: defineAction({
     description:
-      "Bulk export for the character-chat import: returns non-deleted avatar profiles in a single response. Each entry has the profile id, name, and updated_at, plus the complete avatar-profile v1.0 profile body (same shape as getProfile, images include file and url). CR-30/CR-31 (rebuilt): when a profile's primary image is an uploaded image, its entry in THIS export only also carries thumb_base64 — the base64 of a dedicated handover variant (WebP, longest side <= 512px, decoded <= 15,000 bytes, base64 <= 20,000 chars), pre-generated with the display thumbnail and generated on demand here when missing; the field is omitted when no variant fits those caps, and never appears on URL primaries or in getProfile / listProfiles / exportProfile output. Pass the optional ids array to return only those profiles (two-stage diff: listProfileStubs first, then fetch only the changed ones); omit ids to return every non-deleted profile. Pass include_thumb_base64: false to skip the handover variant entirely — no thumb_base64 is attached and no variant generation runs (callers that move the image through getProfileImageChunk instead, like the chara-chat sync mediator, use this so the export response does not carry payload they never read). Read-only; trashed profiles are excluded, matching the import mediator's existing target range.",
+      "Bulk export for the character-chat import: returns non-deleted avatar profiles in a single response. Each entry has the profile id, name, and updated_at, plus the complete avatar-profile v1.0 profile body (same shape as getProfile, images include file and url). CR-30/CR-31 (rebuilt): when a profile's primary image is stored in this app (source upload or generated), its entry in THIS export only also carries thumb_base64 — the base64 of a dedicated handover variant (WebP, longest side <= 512px, decoded <= 15,000 bytes, base64 <= 20,000 chars), pre-generated with the display thumbnail and generated on demand here when missing; the field is omitted when no variant fits those caps, and never appears on URL primaries or in getProfile / listProfiles / exportProfile output. Pass the optional ids array to return only those profiles (two-stage diff: listProfileStubs first, then fetch only the changed ones); omit ids to return every non-deleted profile. Pass include_thumb_base64: false to skip the handover variant entirely — no thumb_base64 is attached and no variant generation runs (callers that move the image through getProfileImageChunk instead, like the chara-chat sync mediator, use this so the export response does not carry payload they never read). Read-only; trashed profiles are excluded, matching the import mediator's existing target range.",
     request: z.object({
       ids: z.array(z.string().min(1)).max(500).optional(),
       include_thumb_base64: z.boolean().default(true),
@@ -7026,15 +7927,20 @@ export const Actions = {
         ctx,
         sorted.map((r) => r.id),
       );
+      const generatedRefsByProfile = await generatedImageRefsByProfile(
+        ctx,
+        sorted.map((r) => r.id),
+      );
       const profiles = await Promise.all(
         sorted.map(async (r) => {
           const profile = await toProfileOut(ctx, r, {
             counts: countsByProfile.get(r.id) ?? ZERO_PENDING_COUNTS,
             catInfo: catInfoByProfile.get(r.id),
+            generatedRefs: generatedRefsByProfile.get(r.id) ?? new Set<string>(),
           });
           // CR-30/CR-31 (rebuilt): attach the handover variant to the
           // primary image entry — only when that entry is the primary
-          // AND is an upload. ensureHandoverBase64 uses the
+          // AND is blob-stored (upload/generated). ensureHandoverBase64 uses the
           // pre-generated variant when one exists, generates it on
           // the spot otherwise (safety net), re-verifies both caps,
           // and returns null when no variant fits — the field is
@@ -7057,7 +7963,7 @@ export const Actions = {
           if (
             args.include_thumb_base64 &&
             primary &&
-            primary.source === "upload" &&
+            isStoredBlobSource(primary.source) &&
             primary.blob_key
           ) {
             const variant = await ensureHandoverBase64(ctx, primary);
@@ -7551,7 +8457,7 @@ export const Actions = {
   // profiles are out of scope.
   getProfileImageChunk: defineAction({
     description:
-      "Chunked transfer for the character-chat image handover: returns one 6,000-character chunk (0-based index) of a profile's primary image handover thumbnail base64 — the same dedicated variant exportAllProfiles attaches as thumb_base64 (WebP, longest side <= 512px, base64 <= 20,000 chars), fetched through the same ensureHandoverBase64 path so the chunks concatenate back to that exact base64. Success returns ok:true with the chunk data, chunk_count, chunk_sha256 (sha256 hex of the chunk's base64 string as UTF-8), total_sha256 (sha256 hex of the decoded WebP image bytes), total_chars (full base64 length), total_bytes (decoded byte count), and mime \"image/webp\". A profile with no image returns ok:false reason \"no_image\"; when no handover variant can be made (e.g. the primary is not an uploaded image) ok:false reason \"no_handover_image\"; an out-of-range index returns ok:false reason \"index_out_of_range\" together with chunk_count. Read-only; trashed profiles are excluded.",
+      "Chunked transfer for the character-chat image handover: returns one 6,000-character chunk (0-based index) of a profile's primary image handover thumbnail base64 — the same dedicated variant exportAllProfiles attaches as thumb_base64 (WebP, longest side <= 512px, base64 <= 20,000 chars), fetched through the same ensureHandoverBase64 path so the chunks concatenate back to that exact base64. Success returns ok:true with the chunk data, chunk_count, chunk_sha256 (sha256 hex of the chunk's base64 string as UTF-8), total_sha256 (sha256 hex of the decoded WebP image bytes), total_chars (full base64 length), total_bytes (decoded byte count), and mime \"image/webp\". A profile with no image returns ok:false reason \"no_image\"; when no handover variant can be made (e.g. the primary is not a blob-stored upload/generated image) ok:false reason \"no_handover_image\"; an out-of-range index returns ok:false reason \"index_out_of_range\" together with chunk_count. Read-only; trashed profiles are excluded.",
     request: z.object({
       profile_id: z.string().min(1),
       index: z.number().int(),
