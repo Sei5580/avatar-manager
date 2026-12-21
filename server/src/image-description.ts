@@ -319,8 +319,8 @@ function moodSentence(mood: string): string {
   if (isPredicate(mood)) return `${mood}。`;
   if (mood.endsWith("佇まい") || mood.endsWith("様子") || mood.endsWith("雰囲気"))
     return `${mood}である。`;
-  if (mood.endsWith("い")) return `${mood}雰囲気である。`;
-  if (mood.endsWith("な")) return `${mood}雰囲気である。`;
+  if (mood.endsWith("い") || mood.endsWith("な"))
+    return `${mood}雰囲気である。`;
   return `${mood}な雰囲気である。`;
 }
 

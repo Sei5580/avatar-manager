@@ -80,21 +80,22 @@ export const uiSettings = sqliteTable("ui_settings", {
 // 参考動画URL and mine the dialogue for tone material), and
 // chara_chat_sync (CR-24: reflect the profile into the chara-chat app
 // discovered in this environment). The SQL column is plain TEXT, so a
-// new kind needs no migration.
+// new kind needs no migration. The kind list is shared with actions.ts
+// so it lives in exactly one place.
+export const GENERATION_KINDS = [
+  "image_generation",
+  "link_summary",
+  "trial_conversation",
+  "profile_apply",
+  "flavor_examples",
+  "video_transcript",
+  "chara_chat_sync",
+] as const;
+
 export const generationRequests = sqliteTable("generation_requests", {
   id: text("id").primaryKey(),
   profileId: text("profile_id"),
-  kind: text("kind", {
-    enum: [
-      "image_generation",
-      "link_summary",
-      "trial_conversation",
-      "profile_apply",
-      "flavor_examples",
-      "video_transcript",
-      "chara_chat_sync",
-    ],
-  }).notNull(),
+  kind: text("kind", { enum: GENERATION_KINDS }).notNull(),
   payload: text("payload").notNull().default("{}"),
   status: text("status", {
     enum: ["pending", "processing", "completed", "failed"],

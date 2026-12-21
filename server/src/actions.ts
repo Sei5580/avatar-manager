@@ -32,7 +32,7 @@ NATURAL_DESCRIPTION_NOTE,
 // Shared shapes
 // ---------------------------------------------------------------------------
 
-export const ELEMENT_KEYS = [
+const ELEMENT_KEYS = [
   // The stored / exported JSON key stays 「性別の印象」 for
   // compatibility with other environments and profile exchange
   // (2026-12-21): only the on-screen label says 「性別」 (the client's
@@ -111,6 +111,19 @@ const elementsSchema = elementsObjectSchema.default({
     "背景": "白（固定）",
   });
 
+// A pending request untouched for this long is treated as stalled
+// (its in-app kick was lost) and may be re-kicked.
+const STALE_MS = 10 * 60 * 1000;
+
+// Whether any appearance element other than 背景 is filled in.
+function hasFilledElements(
+  elements: Partial<Record<(typeof ELEMENT_KEYS)[number], string>>,
+): boolean {
+  return ELEMENT_KEYS.some(
+    (k) => k !== "背景" && (elements[k] ?? "").trim().length > 0,
+  );
+}
+
 // speech.tuning carries only the user's free-text additional
 // instruction (free_note). The former 1-5 numeric tuning values were
 // removed (unused by avatar responses and by sync targets alike);
@@ -125,7 +138,7 @@ const tuningSchema = z.object({
 // = typed/corrected by the user). Manual fields win: generation
 // write-backs never overwrite them. call_user_as stays the top-level
 // profile field (linked); only its source flag lives in speech.sources.
-export const SPEECH_FIELD_KEYS = [
+const SPEECH_FIELD_KEYS = [
   "first_person",
   "second_person",
   "call_user_as",
@@ -214,7 +227,7 @@ const mergedFlavorSchema = z.object({
   traits: z.array(mergedFlavorTraitSchema).default([]),
 });
 
-export function effectiveFlavorFrequency(
+function effectiveFlavorFrequency(
   trait: { frequency?: number | null },
   globalLevel: number,
 ): number {
@@ -231,7 +244,7 @@ const emptyFlavor: z.infer<typeof flavorSchema> = { level: 3, traits: [] };
 // passed in as a candidate, or inferred server-side from the appearance
 // elements — メインカラー first, then 服装 / 髪型・髪色）; "default" is
 // the fallback when nothing could be acquired.
-export const DEFAULT_THEME_COLOR = "#64748b";
+const DEFAULT_THEME_COLOR = "#64748b";
 
 const themeColorSourceSchema = z.enum(["auto", "manual", "default"]);
 
@@ -836,9 +849,7 @@ function elementsFromPayloadObject(
       continue;
     const parsed = elementsObjectSchema.safeParse(candidate);
     if (!parsed.success) continue;
-    const filled = ELEMENT_KEYS.some(
-      (k) => k !== "背景" && (parsed.data[k] ?? "").trim().length > 0,
-    );
+    const filled = hasFilledElements(parsed.data);
     if (filled) return parsed.data;
   }
   return null;
@@ -1061,35 +1072,29 @@ function portrayalMemoryRepairFields(
 // marked trial_conversation write-back uses the replacement rules in
 // applyRegeneratedAutoSpeechFields / applyRegeneratedAutoFlavorTraits;
 // every unmarked write-back keeps the CR-18/CR-20 merge rules exactly.
-function requestHasBackgroundRegen(reqPayload: string): boolean {
+function payloadFlag(reqPayload: string, key: string): boolean {
   try {
     const p = JSON.parse(reqPayload) as unknown;
     return !!(
       p &&
       typeof p === "object" &&
       !Array.isArray(p) &&
-      (p as Record<string, unknown>).regenerate_from_background === true
+      (p as Record<string, unknown>)[key] === true
     );
   } catch {
     return false;
   }
 }
 
+function requestHasBackgroundRegen(reqPayload: string): boolean {
+  return payloadFlag(reqPayload, "regenerate_from_background");
+}
+
 // Does this generation request's payload carry the CR-21 addendum-2
 // memory-repair marker? Only those requests' write-backs may replace
 // avatar_memory (and only with a non-empty returned value).
 function requestHasMemoryRepair(reqPayload: string): boolean {
-  try {
-    const p = JSON.parse(reqPayload) as unknown;
-    return !!(
-      p &&
-      typeof p === "object" &&
-      !Array.isArray(p) &&
-      (p as Record<string, unknown>).avatar_memory_repair === true
-    );
-  } catch {
-    return false;
-  }
+  return payloadFlag(reqPayload, "avatar_memory_repair");
 }
 
 // CR-21 addendum 2: apply a write-back's avatar_memory repair. Only a
@@ -1379,6 +1384,14 @@ const BACKGROUND_REGEN_NOTE =
 // dead site from a fetch-route failure.
 const LINK_FETCH_FALLBACK_NOTE =
   "参考リンクの取得は二段階で行ってください（全プロファイル共通の標準手順です）。第一段階：通常のテキスト取得（テキスト取得経路）で各URLの本文を取得してください。第二段階：第一段階で取得できなかったURL（ネットワークエラー／DNS・接続失敗で応答自体が返らない／HTTPエラー／本文が空または極端に短い／JavaScript必須で本文が取れない等）は、読み取り不可と判断せず、実ブラウザを起動してそのURLを開き、表示された本文を取得してください。unreadable_links に入れてよいのは、第一段階と第二段階の両方で取得できなかったURLだけです。その場合、理由には両段階の失敗内容を分かる範囲で含めてください（例: 「URL（第一段階: 接続失敗／第二段階: ブラウザでも表示不可）」）。第一段階の失敗だけで unreadable_links に入れないでください。";
+
+// CR-29: the two-stage fetch fields every link-reading payload carries,
+// assigned in this exact key order.
+function assignLinkFetchFields(obj: Record<string, unknown>): void {
+  obj.fetch_policy = "two_stage_text_then_browser";
+  obj.link_fetch_note = LINK_FETCH_FALLBACK_NOTE;
+  obj.fetch_fallback_note = LINK_FETCH_FALLBACK_NOTE;
+}
 const VIDEO_FETCH_FALLBACK_NOTE =
   "参考動画の文字起こし取得も二段階で行ってください（全プロファイル共通の標準手順です）。第一段階：通常の方法（字幕／トランスクリプト取得経路）で各動画の文字起こしを取得してください。第二段階：第一段階で取得できなかった動画は、取得不可と判断せず、実ブラウザを起動してその動画ページを開き、字幕・文字起こしを取得してください（ページ内で取得できる字幕データや表示されるトランスクリプトを含みます）。unreadable_videos に入れてよいのは、第一段階と第二段階の両方で取得できなかった動画だけです。その場合、理由には両段階の失敗内容を分かる範囲で含めてください。第一段階の失敗だけで unreadable_videos に入れないでください。";
 
@@ -1427,6 +1440,23 @@ const STRUCTURED_PRIORITY_NOTE =
 // - memo / style / call_user_as: applied as returned — for memo/style
 //   the contract (stated in every payload note) is that the returned
 //   text is already integrated on top of the existing tone.
+// Join catchphrase items with ／, stopping before the joined value
+// would exceed the limit (the schema cap is 1000 chars).
+function joinCatchphraseItems(items: string[], limit = 1000): string {
+  let joined = "";
+  for (const item of items) {
+    const next = joined ? `${joined}／${item}` : item;
+    if (next.length > limit) break;
+    joined = next;
+  }
+  return joined;
+}
+
+// Id for a flavor trait born in a generation write-back.
+function newAutoTraitId(seq: number): string {
+  return `ft_auto_${Date.now().toString(36)}_${seq}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
 // Split a catchphrase value into its items. Both the canonical "／"
 // separator and newlines count as separators (see the merge rules
 // above); items are trimmed and empties dropped.
@@ -1464,12 +1494,7 @@ function applyMergedAutoSpeechFields(
     for (const c of candidates) {
       if (!items.includes(c) && !tombstoned.has(c)) items.push(c);
     }
-    let joined = "";
-    for (const item of items) {
-      const next = joined ? `${joined}／${item}` : item;
-      if (next.length > 1000) break;
-      joined = next;
-    }
+    const joined = joinCatchphraseItems(items);
     if (joined) merged.catchphrase = joined;
   }
   for (const field of ["first_person", "second_person"] as const) {
@@ -1539,7 +1564,7 @@ function applyAutoFlavorTraits(
       // dropped instead of being re-added as a new auto trait.
       if (tombstonedLabels.has(inc.label)) continue;
       traits.push({
-        id: `ft_auto_${Date.now().toString(36)}_${added++}_${Math.random().toString(36).slice(2, 7)}`,
+        id: newAutoTraitId(added++),
         label: inc.label,
         examples: inc.examples.filter((ex) => !deadExamples.has(ex)),
         scenes: [...inc.scenes],
@@ -1585,12 +1610,7 @@ function applyRegeneratedAutoSpeechFields(
     for (const item of splitCatchphraseItems(next.catchphrase)) {
       if (!items.includes(item) && !tombstoned.has(item)) items.push(item);
     }
-    let joined = "";
-    for (const item of items) {
-      const candidate = joined ? `${joined}／${item}` : item;
-      if (candidate.length > 1000) break;
-      joined = candidate;
-    }
+    const joined = joinCatchphraseItems(items);
     if (joined) next.catchphrase = joined;
     else delete next.catchphrase;
   }
@@ -1634,7 +1654,7 @@ function applyRegeneratedAutoFlavorTraits(
   const freshTrait = (inc: ExtractedFlavorTrait): FlavorTrait => {
     const deadExamples = new Set(tombstonedExamples[inc.label] ?? []);
     return {
-      id: `ft_auto_${Date.now().toString(36)}_${added++}_${Math.random().toString(36).slice(2, 7)}`,
+      id: newAutoTraitId(added++),
       label: inc.label,
       examples: inc.examples.filter((ex) => !deadExamples.has(ex)).slice(0, 10),
       scenes: [...inc.scenes],
@@ -1675,6 +1695,30 @@ type Db = SpaceDb<typeof schema>;
 // agent (pending) or is being worked on (processing).
 function isOpenStatus(s: string): boolean {
   return s === "pending" || s === "processing";
+}
+
+// The SQL form of isOpenStatus, for either request table's status column.
+function openStatusWhere(
+  col:
+    | typeof schema.generationRequests.status
+    | typeof schema.switchRequests.status,
+) {
+  return or(eq(col, "pending"), eq(col, "processing"));
+}
+
+// Of the given profile ids, the ones currently in the trash (F-8/F-14:
+// their open requests are not listed as processing targets).
+async function trashedProfileIds(
+  ctx: Ctx,
+  ids: string[],
+): Promise<Set<string>> {
+  if (ids.length === 0) return new Set();
+  const db = ctx.db<typeof schema>();
+  const profs = await db
+    .select({ id: schema.profiles.id, deletedAt: schema.profiles.deletedAt })
+    .from(schema.profiles)
+    .where(inArray(schema.profiles.id, ids));
+  return new Set(profs.filter((p) => p.deletedAt).map((p) => p.id));
 }
 
 // Insert one fresh generation request in the pending state.
@@ -1765,12 +1809,14 @@ async function upsertOpenGenerationRequest(
 // image_generation keeps its own preview flow.
 // ---------------------------------------------------------------------------
 
-const AUTO_GENERATION_KINDS: ReadonlySet<string> = new Set([
+const AUTO_GEN_KINDS = [
   "link_summary",
   "trial_conversation",
   "flavor_examples",
   "video_transcript",
-]);
+] as const;
+type AutoGenKind = (typeof AUTO_GEN_KINDS)[number];
+const AUTO_GENERATION_KINDS: ReadonlySet<string> = new Set(AUTO_GEN_KINDS);
 
 const AUTO_GENERATION_LABELS: Record<string, string> = {
   link_summary: "背景要約",
@@ -1895,6 +1941,28 @@ async function previewGroupRows(
   return rows.filter((r) => previewPayloadInfo(r.payload).group === group);
 }
 
+// The preview_context object a preview payload carries ({} when absent
+// or not an object), and the profile name it implies: context.name
+// first, then the payload's own name, else "".
+function previewContextOf(
+  obj: Record<string, unknown>,
+): Record<string, unknown> {
+  return obj.preview_context &&
+    typeof obj.preview_context === "object" &&
+    !Array.isArray(obj.preview_context)
+    ? (obj.preview_context as Record<string, unknown>)
+    : {};
+}
+
+function previewNameOf(obj: Record<string, unknown>): string {
+  const context = previewContextOf(obj);
+  return typeof context.name === "string" && context.name
+    ? context.name
+    : typeof obj.name === "string"
+      ? obj.name
+      : "";
+}
+
 // Chain a flavor_examples PREVIEW from a completed link/trial/video
 // preview whose result created auto flavor traits that still have no
 // examples (the preview counterpart of the CR-12 chain in the normal
@@ -1920,12 +1988,7 @@ async function chainFlavorExamplesPreview(
     );
     if (incoming.length === 0) return;
     const payloadObj = parsePayloadObject(req.payload);
-    const context =
-      payloadObj.preview_context &&
-      typeof payloadObj.preview_context === "object" &&
-      !Array.isArray(payloadObj.preview_context)
-        ? (payloadObj.preview_context as Record<string, unknown>)
-        : {};
+    const context = previewContextOf(payloadObj);
     const existingTraits = Array.isArray(payloadObj.flavor_traits)
       ? (payloadObj.flavor_traits as Record<string, unknown>[])
       : [];
@@ -1963,12 +2026,7 @@ async function chainFlavorExamplesPreview(
         !alreadyTargeted.has(t.label),
     );
     if (targets.length === 0) return;
-    const name =
-      typeof context.name === "string" && context.name
-        ? context.name
-        : typeof payloadObj.name === "string"
-          ? payloadObj.name
-          : "";
+    const name = previewNameOf(payloadObj);
     const speechCtx =
       context.speech &&
       typeof context.speech === "object" &&
@@ -2117,17 +2175,8 @@ async function kickAutoGenerationRequest(
     const previewInfo = previewPayloadInfo(req.payload);
     if (previewInfo.discarded) return;
     if (!profileName && previewInfo.preview) {
-      const obj = parsePayloadObject(req.payload);
-      const context =
-        obj.preview_context &&
-        typeof obj.preview_context === "object" &&
-        !Array.isArray(obj.preview_context)
-          ? (obj.preview_context as Record<string, unknown>)
-          : null;
-      if (context && typeof context.name === "string" && context.name)
-        profileName = context.name;
-      else if (typeof obj.name === "string" && obj.name)
-        profileName = obj.name;
+      const name = previewNameOf(parsePayloadObject(req.payload));
+      if (name) profileName = name;
     }
     const listArgs = req.profileId
       ? `profile_id: "${req.profileId}", only_open: false, limit: 100`
@@ -2145,13 +2194,13 @@ async function kickAutoGenerationRequest(
       `(5) 生成に失敗した場合は、同じ completeGenerationRequest を status: "failed"、reason: 失敗理由（日本語で簡潔に）で呼んで理由を記録すること。失敗を黙って放置しないこと。`,
       "アバターの切り替え・反映（profile_apply / switch）は行わないこと。この作業の範囲は上記リクエスト1件の生成と書き戻しまでです。他のリクエストには手を付けないこと。",
     ].join("\n");
-    const stalled = Date.now() - req.updatedAt.getTime() >= 10 * 60 * 1000;
+    const stalled = Date.now() - req.updatedAt.getTime() >= STALE_MS;
     await ctx.agent.spawnTask(task, {
       // A refreshed payload (updatedAt moved) may kick again so the
       // new material is what gets generated; the agent's
       // pending-check + processing mark prevents double execution.
       dedupeKey: stalled
-        ? `auto-gen-${requestId}-retry-${Math.floor(Date.now() / (10 * 60 * 1000))}`
+        ? `auto-gen-${requestId}-retry-${Math.floor(Date.now() / (STALE_MS))}`
         : `auto-gen-${requestId}-${req.updatedAt.getTime()}`,
       expectsAction: "completeGenerationRequest",
     });
@@ -2172,7 +2221,7 @@ async function kickStaleAutoGenerationRequests(
 ): Promise<void> {
   try {
     const db = ctx.db<typeof schema>();
-    const cutoff = new Date(Date.now() - 10 * 60 * 1000);
+    const cutoff = new Date(Date.now() - STALE_MS);
     const rows = await db
       .select({
         id: schema.generationRequests.id,
@@ -2211,33 +2260,24 @@ async function clearAutoGenerationStale(
   patch: Partial<AutoGenerationStale>,
 ): Promise<void> {
   try {
-    const db = ctx.db<typeof schema>();
-    const rows = await db
-      .select()
-      .from(schema.profiles)
-      .where(eq(schema.profiles.id, profileId))
-      .limit(1);
-    const row = rows[0];
-    if (!row || row.deletedAt) return;
-    const data = parseData(row.data);
-    const stale = { ...data.auto_generation_stale };
-    let changed = false;
-    for (const [key, value] of Object.entries(patch)) {
-      const k = key as keyof AutoGenerationStale;
-      if (stale[k] !== value) {
-        stale[k] = value as boolean;
-        changed = true;
-      }
-    }
-    if (!changed) return;
-    data.auto_generation_stale = stale;
-    await db
-      .update(schema.profiles)
-      .set({
-        data: JSON.stringify(withPreparation(data)),
-        updatedAt: new Date(),
-      })
-      .where(eq(schema.profiles.id, profileId));
+    await mutateProfileData(
+      ctx,
+      profileId,
+      (data) => {
+        const stale = { ...data.auto_generation_stale };
+        let changed = false;
+        for (const [key, value] of Object.entries(patch)) {
+          const k = key as keyof AutoGenerationStale;
+          if (stale[k] !== value) {
+            stale[k] = value as boolean;
+            changed = true;
+          }
+        }
+        if (!changed) return false;
+        data.auto_generation_stale = stale;
+      },
+      { skipTrashed: true },
+    );
   } catch {
     // Bookkeeping only; the queued request stands either way.
   }
@@ -2532,7 +2572,9 @@ function extractFlavorExamples(
 // CR-17: 参考動画の文字起こし (video_transcript requests)
 // ---------------------------------------------------------------------------
 
-function normalizeVideoUrls(list: string[] | undefined): string[] {
+// Trim a URL list and drop empty entries (reference links and
+// reference videos share this normalization).
+function normalizeUrlList(list: string[] | undefined): string[] {
   return (list ?? []).map((u) => u.trim()).filter(Boolean);
 }
 
@@ -2565,9 +2607,9 @@ function isYouTubePlaylistUrl(raw: string): boolean {
 // yet — the ones that make a save queue (or refresh) a request.
 function unprocessedVideoUrls(data: ProfileData): string[] {
   const processed = new Set(
-    normalizeVideoUrls(data.background.video_processed_urls),
+    normalizeUrlList(data.background.video_processed_urls),
   );
-  return normalizeVideoUrls(data.background.video_urls).filter(
+  return normalizeUrlList(data.background.video_urls).filter(
     (u) => !processed.has(u),
   );
 }
@@ -2582,7 +2624,7 @@ function buildVideoTranscriptPayload(
   unprocessed: string[],
   opts: { memoryRepair?: boolean } = {},
 ): string {
-  const allVideoUrls = normalizeVideoUrls(data.background.video_urls);
+  const allVideoUrls = normalizeUrlList(data.background.video_urls);
   // CR-23: YouTube playlist URLs among the video URLs, flagged so the
   // chat side expands them (see playlist_note below).
   const playlistUrls = allVideoUrls.filter(isYouTubePlaylistUrl);
@@ -2656,11 +2698,10 @@ async function queueVideoTranscriptRequest(
   data: ProfileData,
   opts: { force?: boolean; memoryRepair?: boolean } = {},
 ): Promise<string | null> {
-  const urls = normalizeVideoUrls(data.background.video_urls);
+  const urls = normalizeUrlList(data.background.video_urls);
   if (urls.length === 0) return null;
   const unprocessed = opts.force ? urls : unprocessedVideoUrls(data);
   if (unprocessed.length === 0) return null;
-  const db = ctx.db<typeof schema>();
   const requestId = await upsertOpenGenerationRequest(
     ctx,
     profileId,
@@ -2674,31 +2715,23 @@ async function queueVideoTranscriptRequest(
   // A (re)queued attempt means the video item is 処理中 again: flip the
   // stored hint to pending and clear the previous failure reason (the
   // D-03 retry path, same as createGenerationRequest for other kinds).
-  const profRows = await db
-    .select()
-    .from(schema.profiles)
-    .where(eq(schema.profiles.id, profileId))
-    .limit(1);
-  if (profRows[0] && !profRows[0].deletedAt) {
-    const current = parseData(profRows[0].data);
-    if (
-      current.preparation.video !== "pending" ||
-      current.preparation_errors.video !== null
-    ) {
+  await mutateProfileData(
+    ctx,
+    profileId,
+    (current) => {
+      if (
+        current.preparation.video === "pending" &&
+        current.preparation_errors.video === null
+      )
+        return false;
       current.preparation = { ...current.preparation, video: "pending" };
       current.preparation_errors = {
         ...current.preparation_errors,
         video: null,
       };
-      await db
-        .update(schema.profiles)
-        .set({
-          data: JSON.stringify(withPreparation(current)),
-          updatedAt: now,
-        })
-        .where(eq(schema.profiles.id, profileId));
-    }
-  }
+    },
+    { skipTrashed: true, now },
+  );
   // In-app auto-generation: the kicked agent fetches the transcripts
   // itself (two-stage read per the payload), no canned phrase.
   await kickAutoGenerationRequest(ctx, requestId);
@@ -2862,9 +2895,7 @@ function buildLinkSummaryPayload(
   // as the payload note) so the chat side cannot miss them.
   obj.speech_merge_note = SPEECH_MERGE_NOTE;
   // CR-29: two-stage fetch is the standard read for EVERY profile.
-  obj.fetch_policy = "two_stage_text_then_browser";
-  obj.link_fetch_note = LINK_FETCH_FALLBACK_NOTE;
-  obj.fetch_fallback_note = LINK_FETCH_FALLBACK_NOTE;
+  assignLinkFetchFields(obj);
   obj.note =
     SUMMARY_CONTENT_NOTE +
     " " +
@@ -2875,7 +2906,7 @@ function buildLinkSummaryPayload(
   // CR-19: only when 「演じる姿・状況」 is set (and its bias is not
   // failed, CR-21) — material-based generation uses only the matching
   // parts of the sources. When unset, no portrayal keys are added.
-  Object.assign(obj, portrayalFields(data, portrayalGenerationNote));
+  Object.assign(obj, portrayalGenerationFields(data));
   // CR-21 addendum 2: only for the repair re-queue of a
   // portrayal_focus removal.
   if (opts?.memoryRepair) Object.assign(obj, portrayalMemoryRepairFields(data));
@@ -2917,9 +2948,7 @@ function buildTrialPayload(
   }
   // CR-29: trial payloads carry the same two-stage fetch fields (the
   // greeting/tone inference reads the same background links).
-  obj.fetch_policy = "two_stage_text_then_browser";
-  obj.link_fetch_note = LINK_FETCH_FALLBACK_NOTE;
-  obj.fetch_fallback_note = LINK_FETCH_FALLBACK_NOTE;
+  assignLinkFetchFields(obj);
   // CR-32: a regeneration request states the flavor replacement rule
   // instead of the CR-20 merge rule (see the speech notes above).
   obj.flavor_note = opts?.regenerateFromBackground
@@ -3063,7 +3092,7 @@ async function ensurePreparationRequests(
     .where(
       and(
         eq(schema.generationRequests.profileId, profileId),
-        inArray(schema.generationRequests.status, ["pending", "processing"]),
+        openStatusWhere(schema.generationRequests.status),
       ),
     );
   // An open preview does not satisfy the guarantee: it applies
@@ -3188,26 +3217,19 @@ async function failOrphanedPreparationItem(
     )
   )
     return;
-  const prof = await db
-    .select()
-    .from(schema.profiles)
-    .where(eq(schema.profiles.id, profileId))
-    .limit(1);
-  if (!prof[0] || prof[0].deletedAt) return;
-  const data = parseData(prof[0].data);
-  if (calcPreparation(data)[kindKey] !== "pending") return;
-  data.preparation = { ...data.preparation, [kindKey]: "failed" };
-  data.preparation_errors = {
-    ...data.preparation_errors,
-    [kindKey]: reason,
-  };
-  await db
-    .update(schema.profiles)
-    .set({
-      data: JSON.stringify(withPreparation(data)),
-      updatedAt: new Date(),
-    })
-    .where(eq(schema.profiles.id, profileId));
+  await mutateProfileData(
+    ctx,
+    profileId,
+    (data) => {
+      if (calcPreparation(data)[kindKey] !== "pending") return false;
+      data.preparation = { ...data.preparation, [kindKey]: "failed" };
+      data.preparation_errors = {
+        ...data.preparation_errors,
+        [kindKey]: reason,
+      };
+    },
+    { skipTrashed: true },
+  );
 }
 
 // CR-10 read/write normalization: an invalid color falls back to the
@@ -3472,7 +3494,7 @@ function mergePreservingManagedFields(
       before.background.portrayal_focus_failure_reason,
     portrayal_focus_checks: { ...before.background.portrayal_focus_checks },
   };
-  const linksOf = (d: ProfileData) => d.background.links.map((l) => l.trim()).filter(Boolean);
+  const linksOf = (d: ProfileData) => normalizeUrlList(d.background.links);
   if (
     !allowClear.includes("links") &&
     linksOf(out).length === 0 &&
@@ -3486,8 +3508,8 @@ function mergePreservingManagedFields(
   // removed every URL on purpose.
   if (
     !allowClear.includes("video_urls") &&
-    normalizeVideoUrls(out.background.video_urls).length === 0 &&
-    normalizeVideoUrls(before.background.video_urls).length > 0
+    normalizeUrlList(out.background.video_urls).length === 0 &&
+    normalizeUrlList(before.background.video_urls).length > 0
   ) {
     out.background = {
       ...out.background,
@@ -3866,12 +3888,7 @@ const profileOutSchema = z.object({
   // been pressed yet), not 準備中 — saving no longer queues generation.
   auto_generation_stale: autoGenerationStaleSchema,
   open_auto_generation_kinds: z.array(
-    z.enum([
-      "link_summary",
-      "trial_conversation",
-      "flavor_examples",
-      "video_transcript",
-    ]),
+    z.enum(AUTO_GEN_KINDS),
   ),
   created_at: z.string(),
   updated_at: z.string(),
@@ -4179,6 +4196,30 @@ type GeneratedImageRegistration =
   | { ok: true; entry: ImageEntry; via: string }
   | { ok: false };
 
+// Decode a data_base64 image write-back: strict base64 shape, MIME
+// sniffed from the bytes (falling back to a declared type from the
+// allow-list), non-empty and at most 10MB. Null when any check fails.
+function decodeImageBase64(
+  raw: string,
+  declaredMime: string | null | undefined,
+): { bytes: Buffer; mime: string } | null {
+  const compact = raw.replace(/\s+/g, "");
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compact) || compact.length % 4 === 1)
+    return null;
+  const bytes = Buffer.from(compact, "base64");
+  const declared =
+    declaredMime &&
+    ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(
+      declaredMime,
+    )
+      ? declaredMime
+      : null;
+  const mime = sniffImageMime(bytes) ?? declared;
+  if (!mime || bytes.length === 0 || bytes.length > 10 * 1024 * 1024)
+    return null;
+  return { bytes, mime };
+}
+
 // Register the image a generation write-back carries onto the profile
 // and make it THE primary image, whatever was primary before (the old
 // images stay in the list). Accepted shapes, in priority order:
@@ -4290,26 +4331,14 @@ async function registerGeneratedImage(
 
   // 1. data_base64: store the bytes as an owned blob, like uploadImage.
   if (dataBase64) {
-    const compact = dataBase64.replace(/\s+/g, "");
-    if (/^[A-Za-z0-9+/]+={0,2}$/.test(compact) && compact.length % 4 !== 1) {
-      const bytes = Buffer.from(compact, "base64");
-      const sniffed = sniffImageMime(bytes);
-      const declared =
-        mimeType &&
-        ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(
-          mimeType,
-        )
-          ? mimeType
-          : null;
-      const mime = sniffed ?? declared;
-      if (mime && bytes.length > 0 && bytes.length <= 10 * 1024 * 1024) {
-        const key = `avatars/${profileId}/${newId("img")}`;
-        await ctx.blobs.put(key, bytes, { contentType: mime });
-        return appendNew(
-          { id: newId("im"), file: key, blob_key: key, source: "generated" },
-          "data_base64",
-        );
-      }
+    const decoded = decodeImageBase64(dataBase64, mimeType);
+    if (decoded) {
+      const key = `avatars/${profileId}/${newId("img")}`;
+      await ctx.blobs.put(key, decoded.bytes, { contentType: decoded.mime });
+      return appendNew(
+        { id: newId("im"), file: key, blob_key: key, source: "generated" },
+        "data_base64",
+      );
     }
   }
 
@@ -4696,12 +4725,7 @@ async function pregeneratePrimaryThumb(
 type PendingCounts = {
   pending_switch_count: number;
   pending_apply_count: number;
-  open_auto_generation_kinds: (
-    | "link_summary"
-    | "trial_conversation"
-    | "flavor_examples"
-    | "video_transcript"
-  )[];
+  open_auto_generation_kinds: AutoGenKind[];
 };
 
 const ZERO_PENDING_COUNTS: PendingCounts = {
@@ -4722,6 +4746,7 @@ const ZERO_PENDING_COUNTS: PendingCounts = {
 // countOpen filter as listProfiles used before.)
 async function openCountsByProfile(
   ctx: Ctx,
+  profileId?: string,
 ): Promise<Map<string, PendingCounts>> {
   const db = ctx.db<typeof schema>();
   const swRows = await db
@@ -4731,10 +4756,12 @@ async function openCountsByProfile(
     })
     .from(schema.switchRequests)
     .where(
-      or(
-        eq(schema.switchRequests.status, "pending"),
-        eq(schema.switchRequests.status, "processing"),
-      ),
+      profileId
+        ? and(
+            eq(schema.switchRequests.profileId, profileId),
+            openStatusWhere(schema.switchRequests.status),
+          )
+        : openStatusWhere(schema.switchRequests.status),
     );
   const applyRows = await db
     .select({
@@ -4745,10 +4772,10 @@ async function openCountsByProfile(
     .where(
       and(
         eq(schema.generationRequests.kind, "profile_apply"),
-        or(
-          eq(schema.generationRequests.status, "pending"),
-          eq(schema.generationRequests.status, "processing"),
-        ),
+        openStatusWhere(schema.generationRequests.status),
+        ...(profileId
+          ? [eq(schema.generationRequests.profileId, profileId)]
+          : []),
       ),
     );
   const autoRowsAll = await db
@@ -4761,16 +4788,11 @@ async function openCountsByProfile(
     .from(schema.generationRequests)
     .where(
       and(
-        inArray(schema.generationRequests.kind, [
-          "link_summary",
-          "trial_conversation",
-          "flavor_examples",
-          "video_transcript",
-        ]),
-        or(
-          eq(schema.generationRequests.status, "pending"),
-          eq(schema.generationRequests.status, "processing"),
-        ),
+        inArray(schema.generationRequests.kind, [...AUTO_GEN_KINDS]),
+        openStatusWhere(schema.generationRequests.status),
+        ...(profileId
+          ? [eq(schema.generationRequests.profileId, profileId)]
+          : []),
       ),
     );
   // Preview requests are not 生成中 on the profile: nothing applies
@@ -4916,7 +4938,6 @@ async function toProfileOut(
         : img,
     );
   }
-  const db = ctx.db<typeof schema>();
   let pending_switch_count: number;
   let pending_apply_count: number;
   let open_auto_generation_kinds: PendingCounts["open_auto_generation_kinds"];
@@ -4925,50 +4946,12 @@ async function toProfileOut(
     pending_apply_count = opts.counts.pending_apply_count;
     open_auto_generation_kinds = opts.counts.open_auto_generation_kinds;
   } else {
-    const swRows = await db
-      .select({ status: schema.switchRequests.status })
-      .from(schema.switchRequests)
-      .where(eq(schema.switchRequests.profileId, row.id));
-    pending_switch_count = swRows.filter((r) => isOpenStatus(r.status)).length;
-    const genRows = await db
-      .select({ status: schema.generationRequests.status })
-      .from(schema.generationRequests)
-      .where(
-        and(
-          eq(schema.generationRequests.profileId, row.id),
-          eq(schema.generationRequests.kind, "profile_apply"),
-        ),
-      );
-    pending_apply_count = genRows.filter((r) => isOpenStatus(r.status)).length;
-    const autoRows = await db
-      .select({
-        kind: schema.generationRequests.kind,
-        status: schema.generationRequests.status,
-        payload: schema.generationRequests.payload,
-      })
-      .from(schema.generationRequests)
-      .where(
-        and(
-          eq(schema.generationRequests.profileId, row.id),
-          inArray(schema.generationRequests.kind, [
-            "link_summary",
-            "trial_conversation",
-            "flavor_examples",
-            "video_transcript",
-          ]),
-        ),
-      );
-    open_auto_generation_kinds = [
-      ...new Set(
-        autoRows
-          .filter(
-            (r) =>
-              isOpenStatus(r.status) &&
-              !previewPayloadInfo(r.payload).preview,
-          )
-          .map((r) => r.kind),
-      ),
-    ] as PendingCounts["open_auto_generation_kinds"];
+    const counts =
+      (await openCountsByProfile(ctx, row.id)).get(row.id) ??
+      ZERO_PENDING_COUNTS;
+    pending_switch_count = counts.pending_switch_count;
+    pending_apply_count = counts.pending_apply_count;
+    open_auto_generation_kinds = counts.open_auto_generation_kinds;
   }
   // The effective primary image, mirroring the client's
   // primaryImageSrc: the entry flagged is_primary, else the entry the
@@ -5136,8 +5119,60 @@ async function getRow(ctx: Ctx, id: string): Promise<ProfileRow> {
     .where(eq(schema.profiles.id, id))
     .limit(1);
   const row = rows[0];
-  if (!row) throw new Error("プロファイルが見つかりません。");
+  if (!row) throw new Error("アバターが見つかりません。");
   return row;
+}
+
+// Read a profile, mutate its parsed data, and write it back — the
+// shared shape of the bookkeeping writes. The per-site differences
+// are explicit options, never unified away:
+// - skipTrashed: a trashed (or missing) profile is left untouched
+//   and null is returned; without it a missing profile throws like
+//   getRow, and a trashed one is still written. skipMissing leaves
+//   only a missing profile untouched (a trashed one is written).
+// - withPrep: write through withPreparation (default); false writes
+//   the data exactly as mutated (the B-3 sites keep that behavior).
+// - touchUpdatedAt: advance updatedAt (default, to opts.now or the
+//   current time); false leaves updatedAt exactly as stored (R-10).
+// fn returning false skips the write entirely. Returns the mutated
+// data, or null when nothing was written.
+async function mutateProfileData(
+  ctx: Ctx,
+  profileId: string,
+  fn: (data: ProfileData, row: ProfileRow) => boolean | void,
+  opts: {
+    skipTrashed?: boolean;
+    skipMissing?: boolean;
+    withPrep?: boolean;
+    touchUpdatedAt?: boolean;
+    now?: Date;
+  } = {},
+): Promise<ProfileData | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.profiles)
+    .where(eq(schema.profiles.id, profileId))
+    .limit(1);
+  const row = rows[0];
+  if (!row) {
+    if (opts.skipTrashed || opts.skipMissing) return null;
+    throw new Error("アバターが見つかりません。");
+  }
+  if (opts.skipTrashed && row.deletedAt) return null;
+  const data = parseData(row.data);
+  if (fn(data, row) === false) return null;
+  const out = opts.withPrep === false ? data : withPreparation(data);
+  await db
+    .update(schema.profiles)
+    .set({
+      data: JSON.stringify(out),
+      ...(opts.touchUpdatedAt === false
+        ? {}
+        : { updatedAt: opts.now ?? new Date() }),
+    })
+    .where(eq(schema.profiles.id, profileId));
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -5523,15 +5558,7 @@ const generationRequestOut = z.object({
   id: z.string(),
   profile_id: z.string().nullable(),
   profile_name: z.string().nullable(),
-  kind: z.enum([
-    "image_generation",
-    "link_summary",
-    "trial_conversation",
-    "profile_apply",
-    "flavor_examples",
-    "video_transcript",
-    "chara_chat_sync",
-  ]),
+  kind: z.enum(schema.GENERATION_KINDS),
   payload: z.string(),
   status: z.enum(["pending", "processing", "completed", "failed"]),
   result: z.string().nullable(),
@@ -5771,7 +5798,7 @@ async function queueCharaChatSyncRequest(
         eq(schema.generationRequests.kind, "chara_chat_sync"),
       ),
     );
-  const staleCutoff = Date.now() - 10 * 60 * 1000;
+  const staleCutoff = Date.now() - STALE_MS;
   const hasStalled = openSyncRows.some(
     (r) => isOpenStatus(r.status) && r.updatedAt.getTime() <= staleCutoff,
   );
@@ -5833,27 +5860,21 @@ async function queueCharaSyncIfTargetFound(
   return { requestId, targetSlug: target.slug };
 }
 
-// The post-creation queueing shared by createProfile and
-// registerProfile, in this exact order: reload the stored row,
+// registerProfile's post-creation queueing, in this exact order:
+// reload the stored row,
 // pre-generate the primary image's thumbnail (CR-25), queue
 // flavor_examples for traits that need them (CR-12), queue
 // video_transcript for uncovered reference videos (CR-17), run the
 // preparation guarantee (D-1: link_summary / greeting / video items
 // still pending without an open request get one), and — only
 // when syncToCharaChat is true — queue the chara_chat_sync reflection
-// against a discovered target (CR-24). With opts.deferCharaSync the
-// chara_chat_sync step is skipped entirely (the stored preference is
-// unaffected and both returned sync fields stay null): createProfile
-// defers it because the create form still has follow-up steps (image
-// registration and further generation requests) that must land before
-// the profile is reflected; the client queues the sync itself at the
-// end via createGenerationRequest (R-4). registerProfile queues
-// immediately, as before.
+// against a discovered target (CR-24). createProfile does none of
+// this (saving queues no auto-generation and defers the sync to the
+// client, R-4); registerProfile queues immediately, as before.
 async function runPostCreateTasks(
   ctx: Ctx,
   id: string,
   syncToCharaChat: boolean,
-  opts: { deferCharaSync?: boolean; autoGenerate?: boolean } = {},
 ): Promise<{
   videoRequestId: string | null;
   charaSyncRequestId: string | null;
@@ -5863,33 +5884,28 @@ async function runPostCreateTasks(
   const data = parseData(row.data);
   await pregeneratePrimaryThumb(ctx, data);
   // 自動生成ボタン化 (2026-12-21): the create FORM's save queues no
-  // auto-generation at all (opts.autoGenerate=false) — the user starts
-  // it with the 「自動生成」 button (runAutoGeneration), and the stale
-  // flags createProfile recorded say what is 未生成 until then.
-  // registerProfile (the chat agent registering a profile made
-  // outside the form) keeps the previous behavior: flavor_examples /
-  // video_transcript queue here and the D-1 preparation guarantee
-  // queues link_summary / trial_conversation, so a chat-made avatar
-  // still completes itself without a form visit.
-  let videoRequestId: string | null = null;
-  if (opts.autoGenerate !== false) {
-    await queueFlavorExamplesRequest(ctx, id, row.name, data);
-    videoRequestId = await queueVideoTranscriptRequest(
-      ctx,
-      id,
-      row.name,
-      data,
-    );
-    // D-1/D-3: the preparation guarantee runs AFTER flavor/video and
-    // BEFORE chara_chat_sync (the sync stays last, R-4): any item that
-    // derives as pending without an open request — above all
-    // link_summary and the greeting, which no server path queued before
-    // — gets exactly one request here, whichever creation path ran.
-    await ensurePreparationRequests(ctx, id);
-  }
+  // auto-generation at all — the user starts it with the 「自動生成」
+  // button. registerProfile (the chat agent registering a profile
+  // made outside the form) keeps the previous behavior:
+  // flavor_examples / video_transcript queue here and the D-1
+  // preparation guarantee queues link_summary / trial_conversation,
+  // so a chat-made avatar still completes itself without a form visit.
+  await queueFlavorExamplesRequest(ctx, id, row.name, data);
+  const videoRequestId = await queueVideoTranscriptRequest(
+    ctx,
+    id,
+    row.name,
+    data,
+  );
+  // D-1/D-3: the preparation guarantee runs AFTER flavor/video and
+  // BEFORE chara_chat_sync (the sync stays last, R-4): any item that
+  // derives as pending without an open request — above all
+  // link_summary and the greeting, which no server path queued before
+  // — gets exactly one request here, whichever creation path ran.
+  await ensurePreparationRequests(ctx, id);
   let charaSyncRequestId: string | null = null;
   let charaTargetSlug: string | null = null;
-  if (syncToCharaChat && !opts.deferCharaSync) {
+  if (syncToCharaChat) {
     const synced = await queueCharaSyncIfTargetFound(
       ctx,
       id,
@@ -6100,13 +6116,7 @@ async function ensureDefaultProfile(ctx: Ctx): Promise<boolean> {
 }
 
 async function firstRunGuidePending(ctx: Ctx): Promise<boolean> {
-  const db = ctx.db<typeof schema>();
-  const rows = await db
-    .select({ value: schema.uiSettings.value })
-    .from(schema.uiSettings)
-    .where(eq(schema.uiSettings.key, FIRST_RUN_GUIDE_KEY))
-    .limit(1);
-  return rows[0]?.value === "pending";
+  return (await getUiSetting(ctx, FIRST_RUN_GUIDE_KEY)) === "pending";
 }
 
 // ---------------------------------------------------------------------------
@@ -6141,14 +6151,10 @@ const draftImageStateSchema = z.object({
 type DraftImageState = z.infer<typeof draftImageStateSchema>;
 
 async function loadDraftImage(ctx: Ctx): Promise<DraftImageState | null> {
-  const db = ctx.db<typeof schema>();
-  const rows = await db
-    .select()
-    .from(schema.uiSettings)
-    .where(eq(schema.uiSettings.key, DRAFT_IMAGE_KEY));
-  if (!rows[0]) return null;
+  const value = await getUiSetting(ctx, DRAFT_IMAGE_KEY);
+  if (!value) return null;
   try {
-    return draftImageStateSchema.parse(JSON.parse(rows[0].value));
+    return draftImageStateSchema.parse(JSON.parse(value));
   } catch {
     return null;
   }
@@ -6158,24 +6164,11 @@ async function saveDraftImage(
   ctx: Ctx,
   state: DraftImageState | null,
 ): Promise<void> {
-  const db = ctx.db<typeof schema>();
   if (state === null) {
-    await db
-      .delete(schema.uiSettings)
-      .where(eq(schema.uiSettings.key, DRAFT_IMAGE_KEY));
+    await deleteUiSetting(ctx, DRAFT_IMAGE_KEY);
     return;
   }
-  await db
-    .insert(schema.uiSettings)
-    .values({
-      key: DRAFT_IMAGE_KEY,
-      value: JSON.stringify(state),
-      updatedAt: new Date(),
-    })
-    .onConflictDoUpdate({
-      target: schema.uiSettings.key,
-      set: { value: JSON.stringify(state), updatedAt: new Date() },
-    });
+  await upsertUiSetting(ctx, DRAFT_IMAGE_KEY, JSON.stringify(state));
 }
 
 // Delete a draft blob unless a profile already references it (the
@@ -6218,7 +6211,7 @@ async function completeGenerationRequestImpl(
     .where(eq(schema.generationRequests.id, args.request_id))
     .limit(1);
   const req = rows[0];
-  if (!req) throw new Error("生成リクエストが見つかりません。");
+  if (!req) throw new Error("生成の記録が見つかりません。");
   // R-11: a repeated write-back for an already-finished request
   // must not re-apply its effects (images appended twice, speech
   // merged twice, an older profile re-activated, …).
@@ -6532,14 +6525,10 @@ async function completeGenerationRequestImpl(
           // greeting preparation item resolves from the kept
           // greeting below. Requests queued before base_greeting
           // existed carry no pin and behave exactly as before.
-          let baseGreeting: string | null = null;
-          try {
-            const p = JSON.parse(req.payload) as Record<string, unknown>;
-            if (typeof p.base_greeting === "string")
-              baseGreeting = p.base_greeting;
-          } catch {
-            baseGreeting = null;
-          }
+          const baseGreetingValue =
+            parsePayloadObject(req.payload).base_greeting;
+          const baseGreeting =
+            typeof baseGreetingValue === "string" ? baseGreetingValue : null;
           const greetingEditedSinceQueue =
             baseGreeting !== null && data.greeting !== baseGreeting;
           const greetingText =
@@ -6683,7 +6672,7 @@ async function completeGenerationRequestImpl(
       // (and every content field) stays exactly as it was and
       // remains usable.
       const data = parseData(prof[0].data);
-      const currentUrls = normalizeVideoUrls(data.background.video_urls);
+      const currentUrls = normalizeUrlList(data.background.video_urls);
       // R-2: only the URLs THIS request actually carried may newly
       // count as attempted — the video_urls in its payload,
       // intersected with the URLs the profile has at write-back
@@ -6691,24 +6680,18 @@ async function completeGenerationRequestImpl(
       // URL added while the request was being processed as
       // attempted without it ever being transcribed.) The union
       // with the already-recorded processed URLs is kept.
-      const payloadUrls = ((): string[] => {
-        try {
-          const p = JSON.parse(req.payload) as Record<string, unknown>;
-          return Array.isArray(p.video_urls)
-            ? normalizeVideoUrls(
-                p.video_urls.filter(
-                  (u): u is string => typeof u === "string",
-                ),
-              )
-            : [];
-        } catch {
-          return [];
-        }
-      })();
+      const payloadVideoUrls = parsePayloadObject(req.payload).video_urls;
+      const payloadUrls = Array.isArray(payloadVideoUrls)
+        ? normalizeUrlList(
+            payloadVideoUrls.filter(
+              (u): u is string => typeof u === "string",
+            ),
+          )
+        : [];
       const currentUrlSet = new Set(currentUrls);
       const processedUrls = [
         ...new Set([
-          ...normalizeVideoUrls(data.background.video_processed_urls),
+          ...normalizeUrlList(data.background.video_processed_urls),
           ...payloadUrls.filter((u) => currentUrlSet.has(u)),
         ]),
       ];
@@ -6980,6 +6963,233 @@ async function completeGenerationRequestImpl(
   return { ok: true };
 }
 
+// Record an in-app image generation failure on the profile data: the
+// preview becomes failed, and with no representative image the image
+// preparation item fails with the same reason. `reason` is the final
+// (already capped) text. Callers persist the data themselves.
+function markPreviewFailed(data: ProfileData, reason: string): void {
+  if (!data.image_preview) return;
+  data.image_preview = {
+    ...data.image_preview,
+    status: "failed",
+    error: reason,
+    updated_at: new Date().toISOString(),
+  };
+  if (!hasRepresentativeImage(data)) {
+    data.preparation = { ...data.preparation, image: "failed" };
+    data.preparation_errors = {
+      ...data.preparation_errors,
+      image: reason,
+    };
+  }
+}
+
+// Delete an unadopted preview blob unless an adopted image on this
+// profile (or any image on another profile) shares the blob key.
+async function deletePreviewBlobIfUnreferenced(
+  ctx: Ctx,
+  data: ProfileData,
+  profileId: string,
+  blobKey: string | null | undefined,
+): Promise<void> {
+  if (
+    blobKey &&
+    !data.images.some((i) => i.blob_key === blobKey) &&
+    !(await blobKeyReferencedByOtherProfile(ctx, blobKey, profileId))
+  ) {
+    try {
+      await ctx.blobs.delete(blobKey);
+    } catch {
+      // Best-effort cleanup; the profile row is the source of truth.
+    }
+  }
+}
+
+// ui_settings key/value access (UI preferences and drafts live there
+// because the sandboxed iframe denies localStorage).
+async function getUiSetting(ctx: Ctx, key: string): Promise<string | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select({ value: schema.uiSettings.value })
+    .from(schema.uiSettings)
+    .where(eq(schema.uiSettings.key, key));
+  return rows[0]?.value ?? null;
+}
+
+async function upsertUiSetting(
+  ctx: Ctx,
+  key: string,
+  value: string,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const now = new Date();
+  await db
+    .insert(schema.uiSettings)
+    .values({ key, value, updatedAt: now })
+    .onConflictDoUpdate({
+      target: schema.uiSettings.key,
+      set: { value, updatedAt: now },
+    });
+}
+
+async function deleteUiSetting(ctx: Ctx, key: string): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  await db.delete(schema.uiSettings).where(eq(schema.uiSettings.key, key));
+}
+
+// The screens current_view may name (restored after a reload).
+function isValidCurrentView(v: string | undefined): boolean {
+  return (
+    v === "list" ||
+    v === "create" ||
+    v === "trash" ||
+    (v !== undefined && /^detail:[A-Za-z0-9_-]+$/.test(v))
+  );
+}
+
+// The profile_apply payload updateProfile queues for the active
+// profile (CR-03): image reference, merged speech/flavor views, and
+// the acting notes. Key order is part of the payload the chat side
+// reads — do not reorder.
+function buildProfileApplyPayload(args: {
+  name: string;
+  profileId: string;
+  clean: ProfileData;
+  refValue: Awaited<ReturnType<typeof buildReferenceImage>>["ref_value"];
+  reference: Awaited<ReturnType<typeof buildReferenceImage>>["reference"];
+  primary: ImageEntry | null;
+}): string {
+  const { name, profileId, clean, refValue: ref_value, reference, primary } =
+    args;
+  const flavor = mergedFlavorView(clean);
+  const portrayalValue = portrayalEffectiveValue(clean);
+  return JSON.stringify({
+    name,
+    image_base: {
+      type: clean.image_base.type,
+      image_ref: ref_value,
+    },
+    image_ref: ref_value,
+    primary_image: primary
+      ? {
+          id: primary.id,
+          file: primary.file,
+          blob_key: primary.blob_key,
+          source: primary.source,
+          url:
+            reference && reference.id === primary.id
+              ? reference.url
+              : null,
+        }
+      : null,
+    primary_image_file: primary?.file ?? ref_value,
+    // CR-28: the single authoritative generation reference,
+    // plus the no-substitution contract.
+    reference_image: reference,
+    reference_image_note: reference ? REFERENCE_IMAGE_NOTE : null,
+    // 画像登録の必須化: a generated image must be registered
+    // on the profile too, or the card shows nothing.
+    profile_id: profileId,
+    image_registration_note: SWITCH_IMAGE_REGISTRATION_NOTE,
+    speech_style: clean.speech.style,
+    speech_tuning: clean.speech.tuning,
+    call_user_as: clean.call_user_as,
+    // CR-22: the standing address note rides along on every
+    // acting payload (see ADDRESS_NOTE).
+    address_note: ADDRESS_NOTE,
+    // CR-06: the merged (manual-priority) structured speech
+    // fields. Stored values already are the merge result, and
+    // the chat side treats this as authoritative for tone.
+    speech: mergedSpeechView(clean),
+    speech_structured: speechStructuredPayload(clean, {
+      withStyle: true,
+    }),
+    speech_sources: { ...clean.speech.sources },
+    // CR-07: 「私の扱い」 is authoritative for how the avatar
+    // treats the user after applying (master/servant, equal
+    // friends, … — distance and attitude, not just the name).
+    user_relationship: clean.background.user_relationship ?? null,
+    background_user_relationship:
+      clean.background.user_relationship ?? null,
+    // CR-17: tone findings from the reference videos'
+    // dialogue — reference material for the applied tone.
+    video_notes: clean.background.video_notes ?? null,
+    background_video_notes: clean.background.video_notes ?? null,
+    // CR-08: the merged flavor setting (manual-priority):
+    // the user's level plus the ENABLED traits only. The chat
+    // side performs flavor in its replies according to this —
+    // level 0 = none, 1-2 = only at key moments, 3 = naturally
+    // at milestones, 4-5 = frequently.
+    // CR-14: each trait carries effective_frequency; the chat
+    // side follows THAT per trait (0 = never show that trait,
+    // even when the global level is high).
+    flavor,
+    flavor_level: clean.flavor.level,
+    flavor_traits: flavor.traits,
+    flavor_enabled_traits: flavor.traits,
+    // CR-19: only when 「演じる姿・状況」 is set — it is the
+    // premise for how to act after applying (empty object when
+    // unused, so the payload is unchanged then).
+    ...portrayalActingFields(clean),
+    summary: clean.summary,
+    note:
+      "アクティブなプロファイルの更新を即時反映してください。口調・名前・呼び方は即時適用し、画像が変わっていれば候補生成→ユーザー選択→セットまで行ってください。user_relationship（私の扱い）が指定されている場合は、切り替え後のユーザーへの接し方（距離感・態度）の基準としてそれを正としてください。未指定（null）の場合は背景や呼び方から自然に推定される扱いのままで構いません。video_notes（参考動画の台詞から読み取れた口調の特徴）がある場合は、口調の参考資料として併せて使ってください。flavor（フレーバー設定）がある場合は、各項目の実効頻度（effective_frequency = 項目の frequency ?? 全体の level）に従って応答にキャラクターらしいフレーバーを出してください（実効0=その項目は出さない、1〜2=ここぞの場面だけ、3=節目に自然に、4〜5=頻繁に）。全体の level だけで判断せず、項目ごとの effective_frequency を優先してください。書き戻しは candidate_id と image_ref のみです。" +
+      ` ${SWITCH_IMAGE_REGISTRATION_NOTE}` +
+      (reference ? ` ${REFERENCE_IMAGE_NOTE}` : "") +
+      (portrayalValue
+        ? ` ${portrayalActingNote(portrayalValue)}`
+        : ""),
+  });
+}
+
+// Add an image entry to a profile (uploadImage / addImageByUrl share
+// this): append, clear candidate_id and the representative-elements
+// snapshot when the new image becomes representative (F-7), point
+// image_base at it (CR-28 syncImageBaseRef), re-acquire the theme
+// color (CR-10), mark the image preparation done, persist, and
+// pre-generate the thumbnail (CR-25). Returns the new image id.
+async function addImageEntry(
+  ctx: Ctx,
+  profileId: string,
+  data: ProfileData,
+  entry: Omit<ImageEntry, "id" | "is_primary">,
+  makePrimaryArg: boolean,
+  themeColorCandidate: string | null,
+): Promise<string> {
+  const db = ctx.db<typeof schema>();
+  const imageId = newId("im");
+  const makePrimary = makePrimaryArg || data.images.length === 0;
+  appendImage(data, { id: imageId, ...entry }, makePrimary);
+  if (makePrimary) {
+    data.candidate_id = null;
+    // The representative image no longer comes from element
+    // generation, so the elements/image mismatch warning stops.
+    data.representative_image_elements = null;
+  }
+  data.image_base = { ...data.image_base, type: "image" };
+  // CR-28: the generation reference follows the effective primary
+  // entry — the new image when it became primary, the existing
+  // primary when it did not.
+  syncImageBaseRef(data, true);
+  // CR-10: a new representative image re-acquires the theme color
+  // from the image — except when the user picked it manually.
+  applyThemeColorCandidate(data, themeColorCandidate);
+  // Registering a replacement image is one of the A-09 alternatives:
+  // it clears a previous image-generation failure (D-03).
+  data.preparation = { ...data.preparation, image: "done" };
+  data.preparation_errors = { ...data.preparation_errors, image: null };
+  const withPrep = withPreparation(data);
+  await db
+    .update(schema.profiles)
+    .set({ data: JSON.stringify(withPrep), updatedAt: new Date() })
+    .where(eq(schema.profiles.id, profileId));
+  // CR-25: pre-generate the new primary image's thumbnail now (for a
+  // URL image the original URL stays in the profile JSON untouched —
+  // the thumbnail is a separate blob alongside).
+  await pregeneratePrimaryThumb(ctx, withPrep);
+  return imageId;
+}
+
 export const Actions = {
   listProfiles: defineAction({
     description:
@@ -7076,10 +7286,7 @@ export const Actions = {
         .select()
         .from(schema.switchRequests)
         .where(
-          or(
-            eq(schema.switchRequests.status, "pending"),
-            eq(schema.switchRequests.status, "processing"),
-          ),
+          openStatusWhere(schema.switchRequests.status),
         )
         .orderBy(desc(schema.switchRequests.createdAt));
       const liveProfileIds = new Set(allRows.map((r) => r.id));
@@ -7217,25 +7424,23 @@ export const Actions = {
       if (args.category_ids !== undefined) {
         await setProfileCategoryIds(ctx, id, args.category_ids);
       }
-      // Post-creation queueing (CR-12 flavor_examples, CR-25 thumbnail
-      // pre-generation, CR-17 video_transcript), shared with
-      // registerProfile — see runPostCreateTasks. CR-24 chara_chat_sync
-      // is DEFERRED here (R-4): the create form's follow-up steps come
-      // first, and the client queues the sync itself at the end via
-      // createGenerationRequest, so both sync fields stay null.
-      const { videoRequestId, charaSyncRequestId, charaTargetSlug } =
-        await runPostCreateTasks(ctx, id, !!args.sync_to_chara_chat, {
-          deferCharaSync: true,
-          // Saving never starts auto-generation (自動生成ボタン化):
-          // only the form's 「自動生成」 button does.
-          autoGenerate: false,
-        });
+      // Saving never starts auto-generation (自動生成ボタン化): only
+      // the form's 「自動生成」 button does, so the only post-creation
+      // step here is CR-25 thumbnail pre-generation. CR-24
+      // chara_chat_sync is likewise deferred (R-4): the create form's
+      // follow-up steps come first, and the client queues the sync
+      // itself at the end via createGenerationRequest, so both sync
+      // fields stay null.
+      await pregeneratePrimaryThumb(
+        ctx,
+        parseData((await getRow(ctx, id)).data),
+      );
       ctx.invalidateQueries();
       return {
         id,
-        video_transcript_request_id: videoRequestId,
-        chara_chat_sync_request_id: charaSyncRequestId,
-        chara_chat_target_slug: charaTargetSlug,
+        video_transcript_request_id: null,
+        chara_chat_sync_request_id: null,
+        chara_chat_target_slug: null,
       };
     },
   }),
@@ -7279,8 +7484,8 @@ export const Actions = {
       if (args.category_ids !== undefined) {
         await setProfileCategoryIds(ctx, id, args.category_ids);
       }
-      // Same post-creation queueing as createProfile (the
-      // video_transcript request id is not part of this response).
+      // Post-creation queueing (the video_transcript request id is
+      // not part of this response).
       const { charaSyncRequestId } = await runPostCreateTasks(
         ctx,
         id,
@@ -7433,13 +7638,12 @@ export const Actions = {
         // Same item splitting as the write-back merge (both "／" and
         // newlines), so deletion-record comparisons never depend on
         // which separator form a value happens to be in.
-        const splitCatchphrases = splitCatchphraseItems;
         // --- additions: auto content that disappeared in this save ---
         if (before.speech.sources.catchphrase === "auto") {
           const afterItems = new Set(
-            splitCatchphrases(merged.speech.structured.catchphrase),
+            splitCatchphraseItems(merged.speech.structured.catchphrase),
           );
-          for (const item of splitCatchphrases(
+          for (const item of splitCatchphraseItems(
             before.speech.structured.catchphrase,
           )) {
             if (!afterItems.has(item) && !records.catchphrases.includes(item))
@@ -7480,7 +7684,7 @@ export const Actions = {
         // --- releases: the same content manually re-entered ---
         if (merged.speech.sources.catchphrase === "manual") {
           const items = new Set(
-            splitCatchphrases(merged.speech.structured.catchphrase),
+            splitCatchphraseItems(merged.speech.structured.catchphrase),
           );
           records.catchphrases = records.catchphrases.filter(
             (c) => !items.has(c),
@@ -7511,7 +7715,7 @@ export const Actions = {
       // are no longer on the profile — a removed video's failure record
       // or processed mark must not linger and mislead the detail screen.
       {
-        const currentVideoUrls = normalizeVideoUrls(merged.background.video_urls);
+        const currentVideoUrls = normalizeUrlList(merged.background.video_urls);
         const entryIsCurrent = (e: string) =>
           currentVideoUrls.some((u) => e === u || e.startsWith(u));
         merged.background = {
@@ -7530,17 +7734,15 @@ export const Actions = {
       // this state when the videos were actually removed (a payload
       // that never carried them keeps the stored URLs, so their notes
       // survive untouched).
-      if (normalizeVideoUrls(merged.background.video_urls).length === 0) {
+      if (normalizeUrlList(merged.background.video_urls).length === 0) {
         merged.background = {
           ...merged.background,
           video_notes: null,
           video_processed_urls: [],
         };
       }
-      const normalizeLinks = (links: string[]) =>
-        links.map((l) => l.trim()).filter(Boolean);
-      const oldLinks = normalizeLinks(before.background.links);
-      const newLinks = normalizeLinks(merged.background.links);
+      const oldLinks = normalizeUrlList(before.background.links);
+      const newLinks = normalizeUrlList(merged.background.links);
       const linksChanged =
         oldLinks.length !== newLinks.length ||
         oldLinks.some((l, i) => l !== newLinks[i]);
@@ -7592,8 +7794,8 @@ export const Actions = {
       const backgroundTextChanged =
         before.background.text !== merged.background.text &&
         merged.background.text.trim().length > 0;
-      const oldVideoUrls = normalizeVideoUrls(before.background.video_urls);
-      const newVideoUrls = normalizeVideoUrls(merged.background.video_urls);
+      const oldVideoUrls = normalizeUrlList(before.background.video_urls);
+      const newVideoUrls = normalizeUrlList(merged.background.video_urls);
       const videoUrlsChanged =
         oldVideoUrls.length !== newVideoUrls.length ||
         oldVideoUrls.some((u, i) => u !== newVideoUrls[i]);
@@ -7648,9 +7850,8 @@ export const Actions = {
         memory_repair:
           merged.auto_generation_stale.memory_repair || portrayalCleared,
       };
-      const dataIn: ProfileData = merged;
       const clean: ProfileData = withPreparation({
-        ...dataIn,
+        ...merged,
         switch_settings: {
           pass_conversation_summary: false,
         },
@@ -7677,7 +7878,6 @@ export const Actions = {
       // queues the CR-32 regeneration when the user presses the
       // 「自動生成」 button. background_regen_request_id stays null
       // (response compatibility).
-      const backgroundRegenRequestId: string | null = null;
       // F-5 (TC-25b): saving with the chara-chat sync OFF cancels the
       // profile's still-PENDING chara_chat_sync requests — an already
       // queued reflection must not go through after the user turned
@@ -7699,8 +7899,6 @@ export const Actions = {
       // save — they are 未生成 until the 「自動生成」 button
       // (runAutoGeneration) or an explicit per-item retry queues them.
       // The response fields stay for compatibility and report null.
-      const flavorExamplesRequestId: string | null = null;
-      const videoTranscriptRequestId: string | null = null;
       // CR-03 今すぐ反映: exactly one follow-up request, shaped by whether
       // this profile is the active one. Trashed profiles get none (a
       // switch to a trashed profile is not allowed anyway).
@@ -7724,82 +7922,13 @@ export const Actions = {
             id: apply_request_id,
             profileId: args.id,
             kind: "profile_apply",
-            payload: JSON.stringify({
+            payload: buildProfileApplyPayload({
               name: args.name,
-              image_base: {
-                type: clean.image_base.type,
-                image_ref: ref_value,
-              },
-              image_ref: ref_value,
-              primary_image: primary
-                ? {
-                    id: primary.id,
-                    file: primary.file,
-                    blob_key: primary.blob_key,
-                    source: primary.source,
-                    url:
-                      reference && reference.id === primary.id
-                        ? reference.url
-                        : null,
-                  }
-                : null,
-              primary_image_file: primary?.file ?? ref_value,
-              // CR-28: the single authoritative generation reference,
-              // plus the no-substitution contract.
-              reference_image: reference,
-              reference_image_note: reference ? REFERENCE_IMAGE_NOTE : null,
-              // 画像登録の必須化: a generated image must be registered
-              // on the profile too, or the card shows nothing.
-              profile_id: args.id,
-              image_registration_note: SWITCH_IMAGE_REGISTRATION_NOTE,
-              speech_style: clean.speech.style,
-              speech_tuning: clean.speech.tuning,
-              call_user_as: clean.call_user_as,
-              // CR-22: the standing address note rides along on every
-              // acting payload (see ADDRESS_NOTE).
-              address_note: ADDRESS_NOTE,
-              // CR-06: the merged (manual-priority) structured speech
-              // fields. Stored values already are the merge result, and
-              // the chat side treats this as authoritative for tone.
-              speech: mergedSpeechView(clean),
-              speech_structured: speechStructuredPayload(clean, {
-                withStyle: true,
-              }),
-              speech_sources: { ...clean.speech.sources },
-              // CR-07: 「私の扱い」 is authoritative for how the avatar
-              // treats the user after applying (master/servant, equal
-              // friends, … — distance and attitude, not just the name).
-              user_relationship: clean.background.user_relationship ?? null,
-              background_user_relationship:
-                clean.background.user_relationship ?? null,
-              // CR-17: tone findings from the reference videos'
-              // dialogue — reference material for the applied tone.
-              video_notes: clean.background.video_notes ?? null,
-              background_video_notes: clean.background.video_notes ?? null,
-              // CR-08: the merged flavor setting (manual-priority):
-              // the user's level plus the ENABLED traits only. The chat
-              // side performs flavor in its replies according to this —
-              // level 0 = none, 1-2 = only at key moments, 3 = naturally
-              // at milestones, 4-5 = frequently.
-              // CR-14: each trait carries effective_frequency; the chat
-              // side follows THAT per trait (0 = never show that trait,
-              // even when the global level is high).
-              flavor: mergedFlavorView(clean),
-              flavor_level: clean.flavor.level,
-              flavor_traits: mergedFlavorView(clean).traits,
-              flavor_enabled_traits: mergedFlavorView(clean).traits,
-              // CR-19: only when 「演じる姿・状況」 is set — it is the
-              // premise for how to act after applying (empty object when
-              // unused, so the payload is unchanged then).
-              ...portrayalActingFields(clean),
-              summary: clean.summary,
-              note:
-                "アクティブなプロファイルの更新を即時反映してください。口調・名前・呼び方は即時適用し、画像が変わっていれば候補生成→ユーザー選択→セットまで行ってください。user_relationship（私の扱い）が指定されている場合は、切り替え後のユーザーへの接し方（距離感・態度）の基準としてそれを正としてください。未指定（null）の場合は背景や呼び方から自然に推定される扱いのままで構いません。video_notes（参考動画の台詞から読み取れた口調の特徴）がある場合は、口調の参考資料として併せて使ってください。flavor（フレーバー設定）がある場合は、各項目の実効頻度（effective_frequency = 項目の frequency ?? 全体の level）に従って応答にキャラクターらしいフレーバーを出してください（実効0=その項目は出さない、1〜2=ここぞの場面だけ、3=節目に自然に、4〜5=頻繁に）。全体の level だけで判断せず、項目ごとの effective_frequency を優先してください。書き戻しは candidate_id と image_ref のみです。" +
-                ` ${SWITCH_IMAGE_REGISTRATION_NOTE}` +
-                (reference ? ` ${REFERENCE_IMAGE_NOTE}` : "") +
-                (portrayalEffectiveValue(clean)
-                  ? ` ${portrayalActingNote(portrayalEffectiveValue(clean) as string)}`
-                  : ""),
+              profileId: args.id,
+              clean,
+              refValue: ref_value,
+              reference,
+              primary,
             }),
             now,
           });
@@ -7855,8 +7984,8 @@ export const Actions = {
       return {
         ok: true,
         link_summary_requeued: false,
-        flavor_examples_request_id: flavorExamplesRequestId,
-        video_transcript_request_id: videoTranscriptRequestId,
+        flavor_examples_request_id: null,
+        video_transcript_request_id: null,
         apply_kind,
         apply_request_id,
         apply_phrase:
@@ -7872,7 +8001,7 @@ export const Actions = {
         // non-empty value). It now runs in-app automatically, so
         // there is no canned phrase anymore (field kept, always
         // null, for response compatibility).
-        background_regen_request_id: backgroundRegenRequestId,
+        background_regen_request_id: null,
         background_regen_phrase: null,
       };
     },
@@ -7944,7 +8073,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const row = await getRow(ctx, args.id);
       if (row.isDefault)
-        throw new Error("デフォルトアバターのプロファイルは削除できません。");
+        throw new Error("デフォルトのアバターは削除できません。");
       await db
         .update(schema.profiles)
         .set({ deletedAt: new Date(), isActive: false, updatedAt: new Date() })
@@ -8019,7 +8148,7 @@ export const Actions = {
     async handler(ctx, args): Promise<{ ok: true }> {
       const row = await getRow(ctx, args.id);
       if (!row.deletedAt)
-        throw new Error("ゴミ箱に入っていないプロファイルは完全削除できません。");
+        throw new Error("ゴミ箱に入っていないアバターは完全削除できません。");
       await purgeTrashedProfileRow(ctx, row);
       ctx.invalidateQueries();
       return { ok: true };
@@ -8041,51 +8170,20 @@ export const Actions = {
     response: z.object({ image_id: z.string(), url: z.string().nullable() }),
     privileged: [privileged.makeThumbnail, privileged.makeHandoverVariant],
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
       const row = await getRow(ctx, args.profile_id);
       const bytes = Buffer.from(args.data_base64, "base64");
       if (bytes.length > 10 * 1024 * 1024)
-        throw new Error("画像は10MBまでです（アプリ側ルール）。");
+        throw new Error("画像は10MBまでです。");
       const key = `avatars/${args.profile_id}/${newId("img")}`;
       await ctx.blobs.put(key, bytes, { contentType: args.mime_type });
-      const data = parseData(row.data);
-      const imageId = newId("im");
-      const makePrimary = args.make_primary || data.images.length === 0;
-      appendImage(
-        data,
-        { id: imageId, file: key, blob_key: key, source: "upload" },
-        makePrimary,
+      const imageId = await addImageEntry(
+        ctx,
+        args.profile_id,
+        parseData(row.data),
+        { file: key, blob_key: key, source: "upload" },
+        args.make_primary,
+        args.theme_color_candidate,
       );
-      // F-7 (TC-N01): when the new image becomes the representative
-      // image, any stored candidate_id referred to the OLD
-      // representative — it is cleared so the chat side cannot treat
-      // a stale candidate as current.
-      if (makePrimary) {
-        data.candidate_id = null;
-        // The representative image no longer comes from element
-        // generation, so the elements/image mismatch warning stops.
-        data.representative_image_elements = null;
-      }
-      data.image_base = { ...data.image_base, type: "image" };
-      // CR-28: the generation reference follows the effective primary
-      // entry — the new upload when it became primary, the existing
-      // primary when it did not (previously image_ref was overwritten
-      // with the new image's key unconditionally).
-      syncImageBaseRef(data, true);
-      // CR-10: a new representative image re-acquires the theme color
-      // from the image — except when the user picked it manually.
-      applyThemeColorCandidate(data, args.theme_color_candidate);
-      // Registering a replacement image is one of the A-09 alternatives:
-      // it clears a previous image-generation failure (D-03).
-      data.preparation = { ...data.preparation, image: "done" };
-      data.preparation_errors = { ...data.preparation_errors, image: null };
-      const withPrep = withPreparation(data);
-      await db
-        .update(schema.profiles)
-        .set({ data: JSON.stringify(withPrep), updatedAt: new Date() })
-        .where(eq(schema.profiles.id, args.profile_id));
-      // CR-25: pre-generate the new primary image's thumbnail now.
-      await pregeneratePrimaryThumb(ctx, withPrep);
       ctx.invalidateQueries();
       return { image_id: imageId, url: await ctx.blobs.getUrl(key) };
     },
@@ -8103,41 +8201,15 @@ export const Actions = {
     response: z.object({ image_id: z.string() }),
     privileged: [privileged.makeThumbnail, privileged.makeHandoverVariant],
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
       const row = await getRow(ctx, args.profile_id);
-      const data = parseData(row.data);
-      const imageId = newId("im");
-      const makePrimary = args.make_primary || data.images.length === 0;
-      appendImage(
-        data,
-        { id: imageId, file: args.url, blob_key: null, source: "url" },
-        makePrimary,
+      const imageId = await addImageEntry(
+        ctx,
+        args.profile_id,
+        parseData(row.data),
+        { file: args.url, blob_key: null, source: "url" },
+        args.make_primary,
+        args.theme_color_candidate,
       );
-      // F-7 (TC-N01): same rule as uploadImage — a new representative
-      // image invalidates the stored candidate_id.
-      if (makePrimary) {
-        data.candidate_id = null;
-        // The representative image no longer comes from element
-        // generation, so the elements/image mismatch warning stops.
-        data.representative_image_elements = null;
-      }
-      data.image_base = { ...data.image_base, type: "image" };
-      // CR-28: same rule as uploadImage — image_ref follows the
-      // effective primary entry, not unconditionally the added URL.
-      syncImageBaseRef(data, true);
-      // CR-10: same manual-priority theme re-acquisition as uploadImage.
-      applyThemeColorCandidate(data, args.theme_color_candidate);
-      data.preparation = { ...data.preparation, image: "done" };
-      data.preparation_errors = { ...data.preparation_errors, image: null };
-      const withPrep2 = withPreparation(data);
-      await db
-        .update(schema.profiles)
-        .set({ data: JSON.stringify(withPrep2), updatedAt: new Date() })
-        .where(eq(schema.profiles.id, args.profile_id));
-      // CR-25: a URL-specified image gets its thumbnail pre-generated
-      // at registration time (the original URL stays in the profile
-      // JSON untouched — the thumbnail is a separate blob alongside).
-      await pregeneratePrimaryThumb(ctx, withPrep2);
       ctx.invalidateQueries();
       return { image_id: imageId };
     },
@@ -8304,12 +8376,12 @@ export const Actions = {
     }> {
       const db = ctx.db<typeof schema>();
       const row = await getRow(ctx, args.profile_id);
-      if (row.deletedAt) throw new Error("ゴミ箱のプロファイルでは画像を生成できません。");
+      if (row.deletedAt) throw new Error("ゴミ箱のアバターでは画像を生成できません。");
       const data = parseData(row.data);
       const prev = data.image_preview ?? null;
       if (
         prev?.status === "generating" &&
-        Date.now() - new Date(prev.updated_at).getTime() < 10 * 60 * 1000
+        Date.now() - new Date(prev.updated_at).getTime() < STALE_MS
       )
         throw new Error("画像を生成中です。完了するまでお待ちください。");
       if (args.elements) {
@@ -8317,23 +8389,16 @@ export const Actions = {
         if (data.image_base.type === "none") data.image_base.type = "elements";
       }
       const elements = data.image_base.elements;
-      const filled = ELEMENT_KEYS.some(
-        (k) => k !== "背景" && (elements[k] ?? "").trim().length > 0,
-      );
+      const filled = hasFilledElements(elements);
       if (!filled)
-        throw new Error("要素指定が未入力のため、画像を生成できません。要素指定を入力してください。");
+        throw new Error("見た目の指定が未入力のため、画像を生成できません。見た目の指定を入力してください。");
       // A previous unadopted preview is replaced by the new attempt.
-      if (
-        prev?.blob_key &&
-        !data.images.some((i) => i.blob_key === prev.blob_key) &&
-        !(await blobKeyReferencedByOtherProfile(ctx, prev.blob_key, args.profile_id))
-      ) {
-        try {
-          await ctx.blobs.delete(prev.blob_key);
-        } catch {
-          // Best-effort cleanup; the profile row is the source of truth.
-        }
-      }
+      await deletePreviewBlobIfUnreferenced(
+        ctx,
+        data,
+        args.profile_id,
+        prev?.blob_key,
+      );
       const requestId = newId("imgprev");
       const autoAdopt = !hasRepresentativeImage(data);
       data.image_preview = {
@@ -8379,19 +8444,7 @@ export const Actions = {
           (await getRow(ctx, args.profile_id)).data,
         );
         if (failed.image_preview?.request_id === requestId) {
-          failed.image_preview = {
-            ...failed.image_preview,
-            status: "failed",
-            error: reason.slice(0, 1000),
-            updated_at: new Date().toISOString(),
-          };
-          if (!hasRepresentativeImage(failed)) {
-            failed.preparation = { ...failed.preparation, image: "failed" };
-            failed.preparation_errors = {
-              ...failed.preparation_errors,
-              image: reason.slice(0, 1000),
-            };
-          }
+          markPreviewFailed(failed, reason.slice(0, 1000));
           await db
             .update(schema.profiles)
             .set({
@@ -8401,7 +8454,7 @@ export const Actions = {
             .where(eq(schema.profiles.id, args.profile_id));
         }
         ctx.invalidateQueries();
-        throw new Error(`画像生成を開始できませんでした。（${reason}）`);
+        throw new Error(`画像の生成を開始できませんでした。（${reason}）`);
       }
       ctx.invalidateQueries();
       return {
@@ -8449,19 +8502,7 @@ export const Actions = {
           adopted: false,
         };
       if (args.error && !args.data_base64) {
-        data.image_preview = {
-          ...prev,
-          status: "failed",
-          error: args.error.slice(0, 1000),
-          updated_at: new Date().toISOString(),
-        };
-        if (!hasRepresentativeImage(data)) {
-          data.preparation = { ...data.preparation, image: "failed" };
-          data.preparation_errors = {
-            ...data.preparation_errors,
-            image: args.error.slice(0, 1000),
-          };
-        }
+        markPreviewFailed(data, args.error.slice(0, 1000));
         await db
           .update(schema.profiles)
           .set({ data: JSON.stringify(withPreparation(data)), updatedAt: new Date() })
@@ -8473,28 +8514,15 @@ export const Actions = {
           adopted: false,
         };
       }
-      const compact = (args.data_base64 ?? "").replace(/\s+/g, "");
-      const bytes =
-        /^[A-Za-z0-9+/]+={0,2}$/.test(compact) && compact.length % 4 !== 1
-          ? Buffer.from(compact, "base64")
-          : Buffer.alloc(0);
-      const mime = sniffImageMime(bytes) ?? args.mime_type ?? null;
-      if (!mime || bytes.length === 0 || bytes.length > 10 * 1024 * 1024) {
-        const reason =
-          "生成画像を受け取れませんでした（画像データが不正か大きすぎます）。もう一度お試しください。";
-        data.image_preview = {
-          ...prev,
-          status: "failed",
-          error: reason,
-          updated_at: new Date().toISOString(),
-        };
-        if (!hasRepresentativeImage(data)) {
-          data.preparation = { ...data.preparation, image: "failed" };
-          data.preparation_errors = {
-            ...data.preparation_errors,
-            image: reason,
-          };
-        }
+      const decoded = decodeImageBase64(
+        args.data_base64 ?? "",
+        args.mime_type,
+      );
+      if (!decoded) {
+        markPreviewFailed(
+          data,
+          "生成画像を受け取れませんでした（画像データが不正か大きすぎます）。もう一度お試しください。",
+        );
         await db
           .update(schema.profiles)
           .set({ data: JSON.stringify(withPreparation(data)), updatedAt: new Date() })
@@ -8506,6 +8534,7 @@ export const Actions = {
           adopted: false,
         };
       }
+      const { bytes, mime } = decoded;
       const key = `avatars/${args.profile_id}/${newId("img")}`;
       await ctx.blobs.put(key, bytes, { contentType: mime });
       // Auto-adoption: with no representative image, the generated
@@ -8624,17 +8653,12 @@ export const Actions = {
         .update(schema.profiles)
         .set({ data: JSON.stringify(withPreparation(data)), updatedAt: new Date() })
         .where(eq(schema.profiles.id, args.profile_id));
-      if (
-        prev?.blob_key &&
-        !data.images.some((i) => i.blob_key === prev.blob_key) &&
-        !(await blobKeyReferencedByOtherProfile(ctx, prev.blob_key, args.profile_id))
-      ) {
-        try {
-          await ctx.blobs.delete(prev.blob_key);
-        } catch {
-          // Best-effort cleanup.
-        }
-      }
+      await deletePreviewBlobIfUnreferenced(
+        ctx,
+        data,
+        args.profile_id,
+        prev?.blob_key,
+      );
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -8666,15 +8690,13 @@ export const Actions = {
       const prev = await loadDraftImage(ctx);
       if (
         prev?.status === "generating" &&
-        Date.now() - new Date(prev.updated_at).getTime() < 10 * 60 * 1000
+        Date.now() - new Date(prev.updated_at).getTime() < STALE_MS
       )
         throw new Error("画像を生成中です。完了するまでお待ちください。");
       const elements = args.elements;
-      const filled = ELEMENT_KEYS.some(
-        (k) => k !== "背景" && (elements[k] ?? "").trim().length > 0,
-      );
+      const filled = hasFilledElements(elements);
       if (!filled)
-        throw new Error("要素指定が未入力のため、画像を生成できません。要素指定を入力してください。");
+        throw new Error("見た目の指定が未入力のため、画像を生成できません。見た目の指定を入力してください。");
       await deleteDraftBlobIfUnreferenced(ctx, prev?.blob_key ?? null);
       const requestId = newId("draftimg");
       await saveDraftImage(ctx, {
@@ -8715,7 +8737,7 @@ export const Actions = {
           });
         }
         ctx.invalidateQueries();
-        throw new Error(`画像生成を開始できませんでした。（${reason}）`);
+        throw new Error(`画像の生成を開始できませんでした。（${reason}）`);
       }
       ctx.invalidateQueries();
       return { request_id: requestId, status: "generating" };
@@ -8754,13 +8776,11 @@ export const Actions = {
         ctx.invalidateQueries();
         return { ok: true, status: "failed" };
       }
-      const compact = (args.data_base64 ?? "").replace(/\s+/g, "");
-      const bytes =
-        /^[A-Za-z0-9+/]+={0,2}$/.test(compact) && compact.length % 4 !== 1
-          ? Buffer.from(compact, "base64")
-          : Buffer.alloc(0);
-      const mime = sniffImageMime(bytes) ?? args.mime_type ?? null;
-      if (!mime || bytes.length === 0 || bytes.length > 10 * 1024 * 1024) {
+      const decoded = decodeImageBase64(
+        args.data_base64 ?? "",
+        args.mime_type,
+      );
+      if (!decoded) {
         await saveDraftImage(ctx, {
           ...prev,
           status: "failed",
@@ -8771,6 +8791,7 @@ export const Actions = {
         ctx.invalidateQueries();
         return { ok: true, status: "failed" };
       }
+      const { bytes, mime } = decoded;
       const key = `drafts/${newId("img")}`;
       await ctx.blobs.put(key, bytes, { contentType: mime });
       await saveDraftImage(ctx, {
@@ -8895,7 +8916,7 @@ export const Actions = {
         .limit(1);
       const version = versions[0];
       if (!version || version.profileId !== args.profile_id)
-        throw new Error("指定された版が見つかりません。");
+        throw new Error("指定された状態が見つかりません。");
       const snap = JSON.parse(version.snapshot) as {
         name: string;
         favorite: boolean;
@@ -8946,7 +8967,7 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const row = await getRow(ctx, args.profile_id);
-      if (row.deletedAt) throw new Error("ゴミ箱の中のプロファイルには切り替えられません。");
+      if (row.deletedAt) throw new Error("ゴミ箱のアバターには切り替えられません。");
       const id = newId("sw");
       const now = new Date();
       await db.insert(schema.switchRequests).values({
@@ -8989,21 +9010,10 @@ export const Actions = {
       // itself is kept untouched, so restoring the profile makes it
       // reappear exactly as it was. (F-14 later applied the same
       // rule to open generation requests in listGenerationRequests.)
-      let visible = open;
-      if (open.length > 0) {
-        const ids = [...new Set(open.map((r) => r.profileId))];
-        const profs = await db
-          .select({
-            id: schema.profiles.id,
-            deletedAt: schema.profiles.deletedAt,
-          })
-          .from(schema.profiles)
-          .where(inArray(schema.profiles.id, ids));
-        const trashed = new Set(
-          profs.filter((p) => p.deletedAt).map((p) => p.id),
-        );
-        visible = open.filter((r) => !trashed.has(r.profileId));
-      }
+      const trashed = await trashedProfileIds(ctx, [
+        ...new Set(open.map((r) => r.profileId)),
+      ]);
+      const visible = open.filter((r) => !trashed.has(r.profileId));
       const requests = await toSwitchOutMany(ctx, visible);
       return { requests };
     },
@@ -9026,7 +9036,7 @@ export const Actions = {
         .where(eq(schema.switchRequests.id, args.request_id))
         .limit(1);
       const req = rows[0];
-      if (!req) throw new Error("切替リクエストが見つかりません。");
+      if (!req) throw new Error("切り替えの記録が見つかりません。");
       // R-11: a repeated write-back for an already-finished request
       // must not re-apply its effects (e.g. re-activating a profile
       // that is no longer the latest switch target).
@@ -9088,9 +9098,9 @@ export const Actions = {
         .where(eq(schema.switchRequests.id, args.request_id))
         .limit(1);
       const req = rows[0];
-      if (!req) throw new Error("切替リクエストが見つかりません。");
+      if (!req) throw new Error("切り替えの記録が見つかりません。");
       if (req.status === "completed")
-        throw new Error("完了済みのリクエストは消去できません。");
+        throw new Error("完了した記録は消去できません。");
       await db
         .delete(schema.switchRequests)
         .where(eq(schema.switchRequests.id, args.request_id));
@@ -9138,15 +9148,7 @@ export const Actions = {
       "Queues a generation request: link_summary / trial_conversation / flavor_examples / video_transcript run IN-APP automatically (an agent is kicked via spawnTask at queue time and writes back through completeGenerationRequest — no canned phrase to paste into chat; retries through this action also run in-app); image_generation and profile_apply stay chat-side. Kinds: image_generation, link_summary, trial_conversation, profile_apply (CR-03: apply an edit to the active avatar right away; normally created by updateProfile with apply_now=true), or flavor_examples (CR-12: invent example lines for flavor traits whose auto_examples flag is on and whose examples are empty — normally queued by the 「自動生成」 button (runAutoGeneration) or chained after a link_summary / trial_conversation write-back creates such traits; when created through this action for a profile, the payload is rebuilt server-side from the profile's current targets and context, and an already-open flavor_examples request for that profile is refreshed instead of duplicated). Payload is a JSON string describing what to generate. For profile_apply and image_generation the response also carries the canned phrase (CR-04) to paste into chat as the trigger (the image_generation payload's elements include 自由記述, the free-text appearance notes, when set; the payload also gains image_description — the elements assembled server-side into one natural character description, the same assembly the in-app generation routes use — plus image_description_note instructing the chat side to pass that description to the image tool as the prompt itself instead of decomposing the elements back into an item list). CR-06: link_summary / trial_conversation payloads are enriched server-side with the profile's merged speech fields (speech / speech_structured), their sources (speech_sources), and manual_speech_fields — infer the non-manual speech fields from the background links/name and return them in the write-back result. CR-07: those payloads also carry user_relationship (「私の扱い」) with a note to follow it in greeting/tone generation when set; it is the user's own specification and must never be changed by a write-back. CR-08: those payloads also carry the flavor setting (flavor: level + enabled traits; flavor_traits: all stored traits; manual_flavor_traits: the protected manual ones) — infer flavor traits from the background links/name and return them in the write-back result as flavor_traits [{label, examples[], scenes[], enabled}]; never change manual traits or the level. video_transcript (CR-17: fetch the transcripts of the profile's 参考動画URL and mine the dialogue for tone — normally queued by the 「自動生成」 button (runAutoGeneration) when an unprocessed video URL exists; when created through this action the payload is rebuilt server-side from the profile's current video URLs and context with force, and an already-open video_transcript request is refreshed instead of duplicated). CR-23: a YouTube playlist URL (youtube.com/playlist?list=…) among the video URLs is flagged in the payload as playlist_urls with a playlist_note — the chat side expands the list and fetches the transcript of every video in it, mining the whole list's dialogue together into one video_notes; per-video failures are reported in unreadable_videos as 「{playlist URL} 内の {video URL}（reason）」 so they stay tied to the playlist entry, and the playlist URL itself is marked attempted like any other video URL. CR-17: link_summary / trial_conversation payloads also carry video_notes (background.video_notes — tone findings from the reference videos' dialogue) as tone reference material. CR-19: when the profile's 「演じる姿・状況」 (background.portrayal_focus) is set, payloads additionally carry portrayal_focus + portrayal_focus_note — for link_summary / flavor_examples / video_transcript / image_generation, use ONLY the source material matching that portrayal/situation (for videos, the matching chapters/segments) and report back (portrayal_focus_no_match) instead of filling from other periods/states when nothing matches; for trial_conversation, respond in that portrayal/situation. When portrayal_focus is empty, no portrayal keys are added at all. CR-20: link_summary payloads state the unified speech/flavor merge rules in their notes (speech_note / speech_merge_note / note, flavor_note) — speech write-backs merge like CR-18 video write-backs (catchphrase union, first/second person fill-only, memo/style as integrated text) and flavor write-backs merge into existing auto traits instead of replacing them; video_transcript payloads carry the current flavor (flavor / flavor_traits with auto/manual distinction, manual_flavor_traits, flavor_note) and their results may carry flavor_traits. CR-21: the portrayal notes (portrayal_focus_note) now state the fall-back contract — when no source material matches the specified portrayal/situation, ignore the bias and build the summary/tone from ALL material as usual (never replace the summary or notes with a 'no material' text), and report the miss in the result as portrayal_focus_no_match: true with portrayal_focus_no_match_reason (a reason sentence). While a profile's portrayal check state is failed, its bias is inactive and NO portrayal keys are added to any payload (generation, trial, image) — the payload is exactly the one an unused-field profile gets. CR-22: trial_conversation payloads (acting) are enriched server-side with address_note — the standing instruction on how to address the user (呼びかけ・二人称の使い方) — for every profile regardless of its call_user_as / second_person settings, and a profile_apply payload created through this action gains it too; the generation kinds (link_summary / video_transcript / flavor_examples / image_generation) never carry it. CR-24: kind chara_chat_sync reflects one profile into the chara-chat app — normally queued automatically by createProfile/updateProfile when the form's 「キャラチャットに反映する」 checkbox is on; when created through this action the target is re-discovered server-side under the interop contract (primarily an app publishing the getAvatarReceiverInfo self-introduction; fallback an app publishing all of importCharactersBulk / getImportStates / getImportStatus), the payload is rebuilt with the discovered target slug, an already-open request for the profile is refreshed instead of duplicated, and the mediator is kicked; it errors when no receiver exists in this environment. For link_summary / trial_conversation, an already-open request of the same kind for the profile is likewise refreshed with the new payload instead of duplicated (image_generation / profile_apply always create a fresh request). CR-28: profile_apply and image_generation payloads for a profile are enriched server-side with reference_image — the generation reference resolved from the profile's current primary image (uploads carry an openable url alongside the internal blob_key) — and reference_image_note (never substitute another image found in the profile; fail the write-back when the reference cannot be obtained); a profile_apply payload's image_ref is replaced by the resolved reference value when one exists. F-4: trial_conversation payloads are enriched with base_greeting — the profile's greeting at queue time; the write-back compares it against the current greeting and never overwrites a greeting the user edited in the meantime (refreshing an already-pending request keeps its original base_greeting). F-10: link_summary / trial_conversation payloads also carry structured_priority_note — when the structured speech fields and the free-text tone memo disagree, the structured fields win. CR-29: link_summary payloads are enriched server-side with the standard two-stage fetch instruction (fetch_policy: two_stage_text_then_browser, link_fetch_note / fetch_fallback_note, and the same text inside note) — stage 1 is the existing text fetch and stage 2 is a real browser for any URL stage 1 could not read (network/DNS/connection failure, HTTP error, empty or JS-gated body); a URL may be returned in unreadable_links only after BOTH stages failed, with both stages' failure details in the recorded reason. Trial_conversation payloads carry the same fetch fields (their greeting/tone inference reads the same background links), link_summary requests without a profile carry them too, and video_transcript payloads carry the transcript variant (fetch_fallback_note / video_fetch_note) with the same both-stages rule for unreadable_videos. This applies to every profile as the standard read, not to any single profile. 画像登録の必須化: every image_generation and profile_apply payload also carries image_registration_note (and profile_id) — a generated image must be REGISTERED on the profile before the completion write-back (uploadImage with make_primary: true, then include its blob_key/file in the result; or include data_base64 + mime_type in the result for a small image), because an unregistered image never appears on the list card and an image_generation completion without a registrable image is recorded as a failure. The registered image always becomes the primary image, replacing the previous one on the card.",
     request: z.object({
       profile_id: z.string().min(1).nullable().default(null),
-      kind: z.enum([
-        "image_generation",
-        "link_summary",
-        "trial_conversation",
-        "profile_apply",
-        "flavor_examples",
-        "video_transcript",
-        "chara_chat_sync",
-      ]),
+      kind: z.enum(schema.GENERATION_KINDS),
       payload: z.string().max(20000).default("{}"),
     }),
     response: z.object({
@@ -9163,7 +9165,7 @@ export const Actions = {
       // refreshes an already-open request instead of duplicating it.
       if (args.kind === "flavor_examples") {
         if (!args.profile_id)
-          throw new Error("flavor_examples には profile_id が必要です。");
+          throw new Error("フレーバー例文の作成にはアバターの指定が必要です。");
         const row = await getRow(ctx, args.profile_id);
         const queuedId = await queueFlavorExamplesRequest(
           ctx,
@@ -9184,7 +9186,7 @@ export const Actions = {
       // URL even after a failed attempt.
       if (args.kind === "video_transcript") {
         if (!args.profile_id)
-          throw new Error("video_transcript には profile_id が必要です。");
+          throw new Error("参考動画の取り込みにはアバターの指定が必要です。");
         const row = await getRow(ctx, args.profile_id);
         const videoData = parseData(row.data);
         const queuedId = await queueVideoTranscriptRequest(
@@ -9212,12 +9214,12 @@ export const Actions = {
       // this environment the request cannot be created at all.
       if (args.kind === "chara_chat_sync") {
         if (!args.profile_id)
-          throw new Error("chara_chat_sync には profile_id が必要です。");
+          throw new Error("キャラチャットへの反映にはアバターの指定が必要です。");
         const row = await getRow(ctx, args.profile_id);
         const target = await discoverCharaImportTarget(ctx);
         if (!target)
           throw new Error(
-            "取り込み用インターフェースを持つ連携先アプリが見つかりません。",
+            "キャラチャットが見つかりません。",
           );
         const queuedId = await queueCharaChatSyncRequest(
           ctx,
@@ -9345,11 +9347,7 @@ export const Actions = {
           }
           const descriptionElements =
             elementsFromPayloadObject(obj) ??
-            (ELEMENT_KEYS.some(
-              (k) =>
-                k !== "背景" &&
-                (data.image_base.elements[k] ?? "").trim().length > 0,
-            )
+            (hasFilledElements(data.image_base.elements)
               ? data.image_base.elements
               : null);
           if (descriptionElements) {
@@ -9401,9 +9399,7 @@ export const Actions = {
       // the fallback is a property of the kind, not of one profile.
       if (args.kind === "link_summary" && !payload.includes("link_fetch_note")) {
         const obj: Record<string, unknown> = parsePayloadObject(payload);
-        obj.fetch_policy = "two_stage_text_then_browser";
-        obj.link_fetch_note = LINK_FETCH_FALLBACK_NOTE;
-        obj.fetch_fallback_note = LINK_FETCH_FALLBACK_NOTE;
+        assignLinkFetchFields(obj);
         obj.summary_note = SUMMARY_CONTENT_NOTE;
         if (typeof obj.note !== "string" || !obj.note.includes("二段階"))
           obj.note =
@@ -9445,20 +9441,24 @@ export const Actions = {
       // profile_apply (CR-03) has no preparation item, so it never touches
       // the profile here.
       if (args.profile_id && args.kind !== "profile_apply") {
-        const profRows = await db.select().from(schema.profiles).where(eq(schema.profiles.id, args.profile_id)).limit(1);
-        if (profRows[0]) {
-          const data = parseData(profRows[0].data);
-          const prep = { ...data.preparation };
-          const errors = { ...data.preparation_errors };
-          // Queuing a (re)try clears that item's failed state and reason
-          // (D-03 retry path).
-          if (args.kind === "image_generation") { prep.image = "pending"; errors.image = null; }
-          if (args.kind === "link_summary") { prep.link_summary = "pending"; errors.link_summary = null; }
-          if (args.kind === "trial_conversation") { prep.greeting = "pending"; errors.greeting = null; }
-          data.preparation = prep;
-          data.preparation_errors = errors;
-          await db.update(schema.profiles).set({ data: JSON.stringify(data), updatedAt: now }).where(eq(schema.profiles.id, args.profile_id));
-        }
+        // Written WITHOUT withPreparation, exactly as before (B-3):
+        // the pending hint is stored as-is and re-derived on read.
+        await mutateProfileData(
+          ctx,
+          args.profile_id,
+          (data) => {
+            const prep = { ...data.preparation };
+            const errors = { ...data.preparation_errors };
+            // Queuing a (re)try clears that item's failed state and
+            // reason (D-03 retry path).
+            if (args.kind === "image_generation") { prep.image = "pending"; errors.image = null; }
+            if (args.kind === "link_summary") { prep.link_summary = "pending"; errors.link_summary = null; }
+            if (args.kind === "trial_conversation") { prep.greeting = "pending"; errors.greeting = null; }
+            data.preparation = prep;
+            data.preparation_errors = errors;
+          },
+          { skipMissing: true, withPrep: false, now },
+        );
       }
       // In-app auto-generation: link_summary / trial_conversation
       // (including the detail screen's retry buttons and the
@@ -9499,12 +9499,7 @@ export const Actions = {
     request: z.object({ profile_id: z.string().min(1) }),
     response: z.object({
       queued_kinds: z.array(
-        z.enum([
-          "link_summary",
-          "trial_conversation",
-          "flavor_examples",
-          "video_transcript",
-        ]),
+        z.enum(AUTO_GEN_KINDS),
       ),
       request_ids: z.object({
         link_summary: z.string().nullable(),
@@ -9514,17 +9509,14 @@ export const Actions = {
       }),
     }),
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
       const row = await getRow(ctx, args.profile_id);
       if (row.deletedAt)
-        throw new Error("ゴミ箱の中のプロファイルでは自動生成できません。");
+        throw new Error("ゴミ箱のアバターでは自動生成できません。");
       const data = parseData(row.data);
       const prep = calcPreparation(data);
       const stale = data.auto_generation_stale;
-      const links = data.background.links
-        .map((l) => l.trim())
-        .filter(Boolean);
-      const videoUrls = normalizeVideoUrls(data.background.video_urls);
+      const links = normalizeUrlList(data.background.links);
+      const videoUrls = normalizeUrlList(data.background.video_urls);
       const queued: (
         | "link_summary"
         | "trial_conversation"
@@ -9559,22 +9551,16 @@ export const Actions = {
         );
         // The item is 処理中 again: pending hint on, failure reason off
         // (the D-03 retry shape createGenerationRequest also writes).
-        const current = parseData((await getRow(ctx, args.profile_id)).data);
-        current.preparation = {
-          ...current.preparation,
-          link_summary: "pending",
-        };
-        current.preparation_errors = {
-          ...current.preparation_errors,
-          link_summary: null,
-        };
-        await db
-          .update(schema.profiles)
-          .set({
-            data: JSON.stringify(withPreparation(current)),
-            updatedAt: new Date(),
-          })
-          .where(eq(schema.profiles.id, args.profile_id));
+        await mutateProfileData(ctx, args.profile_id, (current) => {
+          current.preparation = {
+            ...current.preparation,
+            link_summary: "pending",
+          };
+          current.preparation_errors = {
+            ...current.preparation_errors,
+            link_summary: null,
+          };
+        });
         await kickAutoGenerationRequest(ctx, requestId);
         await clearAutoGenerationStale(ctx, args.profile_id, {
           links: false,
@@ -9680,12 +9666,7 @@ export const Actions = {
     response: z.object({
       preview_group: z.string(),
       queued_kinds: z.array(
-        z.enum([
-          "link_summary",
-          "trial_conversation",
-          "flavor_examples",
-          "video_transcript",
-        ]),
+        z.enum(AUTO_GEN_KINDS),
       ),
       request_ids: z.object({
         link_summary: z.string().nullable(),
@@ -9700,7 +9681,7 @@ export const Actions = {
       if (args.profile_id) {
         const row = await getRow(ctx, args.profile_id);
         if (row.deletedAt)
-          throw new Error("ゴミ箱の中のプロファイルでは自動生成できません。");
+          throw new Error("ゴミ箱のアバターでは自動生成できません。");
         stored = parseData(row.data);
       }
       // The generation input is the form exactly as typed; only
@@ -9726,16 +9707,14 @@ export const Actions = {
       }
       const stale = data.auto_generation_stale;
       const storedPrep = stored ? calcPreparation(stored) : null;
-      const normList = (xs: string[]) =>
-        xs.map((x) => x.trim()).filter(Boolean);
-      const links = normList(data.background.links);
-      const videoUrls = normalizeVideoUrls(data.background.video_urls);
+      const links = normalizeUrlList(data.background.links);
+      const videoUrls = normalizeUrlList(data.background.video_urls);
       const linksChanged =
         !!stored &&
-        normList(stored.background.links).join("\n") !== links.join("\n");
+        normalizeUrlList(stored.background.links).join("\n") !== links.join("\n");
       const videoChanged =
         !!stored &&
-        normalizeVideoUrls(stored.background.video_urls).join("\n") !==
+        normalizeUrlList(stored.background.video_urls).join("\n") !==
           videoUrls.join("\n");
       const backgroundChanged =
         !!stored && stored.background.text !== data.background.text;
@@ -9919,12 +9898,7 @@ export const Actions = {
       requests: z.array(
         z.object({
           id: z.string(),
-          kind: z.enum([
-            "link_summary",
-            "trial_conversation",
-            "flavor_examples",
-            "video_transcript",
-          ]),
+          kind: z.enum(AUTO_GEN_KINDS),
           status: z.enum(["pending", "processing", "completed", "failed"]),
           payload: z.string(),
           result: z.string().nullable(),
@@ -9943,13 +9917,8 @@ export const Actions = {
           .filter(
             (
               r,
-            ): r is GenRow & {
-              kind:
-                | "link_summary"
-                | "trial_conversation"
-                | "flavor_examples"
-                | "video_transcript";
-            } => AUTO_GENERATION_KINDS.has(r.kind),
+            ): r is GenRow & { kind: AutoGenKind } =>
+              AUTO_GENERATION_KINDS.has(r.kind),
           )
           .map((r) => {
             const info = previewPayloadInfo(r.payload);
@@ -10009,21 +9978,11 @@ export const Actions = {
     }),
     response: z.object({
       applied_kinds: z.array(
-        z.enum([
-          "link_summary",
-          "trial_conversation",
-          "flavor_examples",
-          "video_transcript",
-        ]),
+        z.enum(AUTO_GEN_KINDS),
       ),
       remaining: z.array(
         z.object({
-          kind: z.enum([
-            "link_summary",
-            "trial_conversation",
-            "flavor_examples",
-            "video_transcript",
-          ]),
+          kind: z.enum(AUTO_GEN_KINDS),
           status: z.enum(["pending", "processing", "completed", "failed"]),
         }),
       ),
@@ -10033,7 +9992,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const target = await getRow(ctx, args.profile_id);
       if (target.deletedAt)
-        throw new Error("ゴミ箱の中のプロファイルにはプレビューを採用できません。");
+        throw new Error("ゴミ箱のアバターにはプレビューを採用できません。");
       const order: Record<string, number> = {
         link_summary: 0,
         trial_conversation: 1,
@@ -10045,12 +10004,7 @@ export const Actions = {
           (order[a.kind] ?? 9) - (order[b.kind] ?? 9) ||
           a.createdAt.getTime() - b.createdAt.getTime(),
       );
-      const applied: (
-        | "link_summary"
-        | "trial_conversation"
-        | "flavor_examples"
-        | "video_transcript"
-      )[] = [];
+      const applied: AutoGenKind[] = [];
       for (const row of rows) {
         const info = previewPayloadInfo(row.payload);
         if (!info.preview || info.adopted || info.discarded) continue;
@@ -10127,7 +10081,7 @@ export const Actions = {
           (await getRow(ctx, args.profile_id)).data,
         );
         const hasLinks = current.background.links.some((l) => l.trim());
-        const hasVideos = normalizeVideoUrls(
+        const hasVideos = normalizeUrlList(
           current.background.video_urls,
         ).length > 0;
         await clearAutoGenerationStale(ctx, args.profile_id, {
@@ -10210,27 +10164,16 @@ export const Actions = {
             .map((r) => r.profileId as string),
         ),
       ];
-      if (openProfileIds.length > 0) {
-        const profs = await db
-          .select({
-            id: schema.profiles.id,
-            deletedAt: schema.profiles.deletedAt,
-          })
-          .from(schema.profiles)
-          .where(inArray(schema.profiles.id, openProfileIds));
-        const trashed = new Set(
-          profs.filter((p) => p.deletedAt).map((p) => p.id),
+      const trashed = await trashedProfileIds(ctx, openProfileIds);
+      if (trashed.size > 0)
+        rows = rows.filter(
+          (r) =>
+            !(
+              isOpenStatus(r.status) &&
+              r.profileId &&
+              trashed.has(r.profileId)
+            ),
         );
-        if (trashed.size > 0)
-          rows = rows.filter(
-            (r) =>
-              !(
-                isOpenStatus(r.status) &&
-                r.profileId &&
-                trashed.has(r.profileId)
-              ),
-          );
-      }
       rows = rows.slice(0, args.limit);
       const requests = await toGenOutMany(ctx, rows);
       return { requests };
@@ -10265,9 +10208,9 @@ export const Actions = {
         .where(eq(schema.generationRequests.id, args.request_id))
         .limit(1);
       const req = rows[0];
-      if (!req) throw new Error("生成リクエストが見つかりません。");
+      if (!req) throw new Error("生成の記録が見つかりません。");
       if (req.status === "completed")
-        throw new Error("完了済みのリクエストは消去できません。");
+        throw new Error("完了した記録は消去できません。");
       const deletedStatus = req.status;
       await db
         .delete(schema.generationRequests)
@@ -10647,7 +10590,7 @@ export const Actions = {
         throw new Error("JSONとして読み取れませんでした。");
       }
       if (raw.format !== "avatar-profile")
-        throw new Error("avatar-profile 形式のファイルではありません。");
+        throw new Error("読み込める形式のファイルではありません。");
       // R-5: a stated format_version must be the one this app writes.
       // An unknown version would otherwise be silently imported and
       // re-saved as 1.0, losing whatever the newer format meant. A
@@ -10657,7 +10600,7 @@ export const Actions = {
         raw.format_version !== "1.0"
       )
         throw new Error(
-          `対応していない format_version です: ${String(raw.format_version)}（このアプリが扱えるのは 1.0 です）。`,
+          `対応していないファイルの版です: ${String(raw.format_version)}（扱えるのは 1.0 です）。`,
         );
       // Shared category form: when the JSON carries a `categories`
       // field (name paths, e.g. [["ゲーム","任天堂","シリーズ名"]]), the
@@ -10684,7 +10627,7 @@ export const Actions = {
           );
         if (!valid)
           throw new Error(
-            "categories の形式が正しくありません（カテゴリ名のパスの配列で指定してください）。",
+            "カテゴリの指定形式が正しくありません。",
           );
         categoryPaths = (rawCats as string[][]).map((p) =>
           p.map((s) => s.trim()),
@@ -10891,13 +10834,7 @@ export const Actions = {
           : null;
       const rawView = byKey.get("current_view");
       const current_view =
-        rawView &&
-        (rawView === "list" ||
-          rawView === "create" ||
-          rawView === "trash" ||
-          /^detail:[A-Za-z0-9_-]+$/.test(rawView))
-          ? rawView
-          : null;
+        rawView && isValidCurrentView(rawView) ? rawView : null;
       return { list_mode, list_sort, current_view };
     },
   }),
@@ -10916,23 +10853,11 @@ export const Actions = {
         list_sort: ["last_used", "name", "created"],
       };
       const viewOk =
-        args.key === "current_view" &&
-        (args.value === "list" ||
-          args.value === "create" ||
-          args.value === "trash" ||
-          /^detail:[A-Za-z0-9_-]+$/.test(args.value));
+        args.key === "current_view" && isValidCurrentView(args.value);
       if (!viewOk && !allowed[args.key]?.includes(args.value)) {
-        throw new Error(`invalid value for ${args.key}: ${args.value}`);
+        throw new Error("設定の値が正しくありません。");
       }
-      const db = ctx.db<typeof schema>();
-      const now = new Date();
-      await db
-        .insert(schema.uiSettings)
-        .values({ key: args.key, value: args.value, updatedAt: now })
-        .onConflictDoUpdate({
-          target: schema.uiSettings.key,
-          set: { value: args.value, updatedAt: now },
-        });
+      await upsertUiSetting(ctx, args.key, args.value);
       return { ok: true };
     },
   }),
@@ -10950,12 +10875,7 @@ export const Actions = {
     request: z.object({ profile_id: z.string().min(1).max(200) }),
     response: z.object({ draft: z.string().nullable() }),
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.uiSettings)
-        .where(eq(schema.uiSettings.key, `edit_draft:${args.profile_id}`));
-      return { draft: rows[0]?.value ?? null };
+      return { draft: await getUiSetting(ctx, `edit_draft:${args.profile_id}`) };
     },
   }),
 
@@ -10968,22 +10888,9 @@ export const Actions = {
     }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args): Promise<{ ok: true }> {
-      const db = ctx.db<typeof schema>();
       const key = `edit_draft:${args.profile_id}`;
-      if (args.draft === null) {
-        await db
-          .delete(schema.uiSettings)
-          .where(eq(schema.uiSettings.key, key));
-      } else {
-        const now = new Date();
-        await db
-          .insert(schema.uiSettings)
-          .values({ key, value: args.draft, updatedAt: now })
-          .onConflictDoUpdate({
-            target: schema.uiSettings.key,
-            set: { value: args.draft, updatedAt: now },
-          });
-      }
+      if (args.draft === null) await deleteUiSetting(ctx, key);
+      else await upsertUiSetting(ctx, key, args.draft);
       return { ok: true };
     },
   }),
@@ -10998,12 +10905,7 @@ export const Actions = {
     request: z.object({}),
     response: z.object({ draft: z.string().nullable() }),
     async handler(ctx) {
-      const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.uiSettings)
-        .where(eq(schema.uiSettings.key, "create_draft"));
-      return { draft: rows[0]?.value ?? null };
+      return { draft: await getUiSetting(ctx, "create_draft") };
     },
   }),
 
@@ -11015,21 +10917,8 @@ export const Actions = {
     }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args): Promise<{ ok: true }> {
-      const db = ctx.db<typeof schema>();
-      if (args.draft === null) {
-        await db
-          .delete(schema.uiSettings)
-          .where(eq(schema.uiSettings.key, "create_draft"));
-      } else {
-        const now = new Date();
-        await db
-          .insert(schema.uiSettings)
-          .values({ key: "create_draft", value: args.draft, updatedAt: now })
-          .onConflictDoUpdate({
-            target: schema.uiSettings.key,
-            set: { value: args.draft, updatedAt: now },
-          });
-      }
+      if (args.draft === null) await deleteUiSetting(ctx, "create_draft");
+      else await upsertUiSetting(ctx, "create_draft", args.draft);
       return { ok: true };
     },
   }),
@@ -11206,18 +11095,7 @@ export const Actions = {
     request: z.object({}),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx): Promise<{ ok: true }> {
-      const db = ctx.db<typeof schema>();
-      await db
-        .insert(schema.uiSettings)
-        .values({
-          key: FIRST_RUN_GUIDE_KEY,
-          value: "dismissed",
-          updatedAt: new Date(),
-        })
-        .onConflictDoUpdate({
-          target: schema.uiSettings.key,
-          set: { value: "dismissed", updatedAt: new Date() },
-        });
+      await upsertUiSetting(ctx, FIRST_RUN_GUIDE_KEY, "dismissed");
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -11309,7 +11187,7 @@ export const Actions = {
         )
         .limit(1);
       const row = rows[0];
-      if (!row) throw new Error("プロファイルが見つかりません。");
+      if (!row) throw new Error("アバターが見つかりません。");
       const data = parseData(row.data);
       // Primary resolution unified with exportAllProfiles:
       // findPrimaryImageEntry, else the first image.
