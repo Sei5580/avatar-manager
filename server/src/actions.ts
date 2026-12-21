@@ -14,6 +14,11 @@ import * as schema from "./schema";
 // server/src/privileged.ts). The descriptor module is generated from
 // privileged.ts at build time.
 import { privileged } from "@space/privileged";
+// The bundled Jolly image bytes for the default-profile seed
+// (ensureDefaultProfile): a fresh environment's 「Muse」 profile is
+// registered with the real image as stored data, not a display-only
+// fallback.
+import { JOLLY_IMAGE_BASE64, JOLLY_IMAGE_MIME } from "./jolly-image";
 
 // ---------------------------------------------------------------------------
 // Shared shapes
@@ -4749,6 +4754,14 @@ const switchRequestOut = z.object({
   id: z.string(),
   profile_id: z.string(),
   profile_name: z.string(),
+  // Whether the target is the default profile (is_default — the
+  // seeded 「Muse」 with the Jolly image). The chat side switches to
+  // it by clearing the avatar back to the system default
+  // (avatar.clear) instead of regenerating from the reference image;
+  // default_avatar_note spells that out and is null for every
+  // non-default target.
+  is_default: z.boolean(),
+  default_avatar_note: z.string().nullable(),
   status: z.enum(["pending", "processing", "completed", "failed"]),
   reason: z.string().nullable(),
   phrase: z.string(),
@@ -4812,6 +4825,12 @@ const switchRequestOut = z.object({
 
 type SwitchRow = typeof schema.switchRequests.$inferSelect;
 
+// Carried on switch outputs whose target is the default profile:
+// the switch is a return to Muse's system default avatar, not a
+// regeneration from the profile's reference image.
+const DEFAULT_AVATAR_SWITCH_NOTE =
+  "このプロファイルはMuseの既定アバター（名前「Muse」、姿はJolly）です。切替時は avatar.clear でシステム既定に戻してください（代表画像からの作り直しは不要です）。名前・口調・挨拶はこのプロファイルの内容に従ってください。";
+
 function switchPhrase(profileName: string, requestId: string): string {
   return `アバター総合管理で「${profileName}」への切替リクエストを作成しました（リクエストID: ${requestId}）。切替を処理してください。`;
 }
@@ -4841,6 +4860,7 @@ function buildSwitchOut(
   name: string,
   profData: ProfileData | null,
   reference: ReferenceImage | null = null,
+  isDefault = false,
 ): z.infer<typeof switchRequestOut> {
   const userRelationship = profData
     ? (profData.background.user_relationship ?? null)
@@ -4852,6 +4872,8 @@ function buildSwitchOut(
     id: row.id,
     profile_id: row.profileId,
     profile_name: name,
+    is_default: isDefault,
+    default_avatar_note: isDefault ? DEFAULT_AVATAR_SWITCH_NOTE : null,
     status: row.status,
     reason: row.reason,
     phrase: switchPhrase(name, row.id),
@@ -4889,6 +4911,7 @@ async function toSwitchOutMany(
       id: schema.profiles.id,
       name: schema.profiles.name,
       data: schema.profiles.data,
+      isDefault: schema.profiles.isDefault,
     })
     .from(schema.profiles)
     .where(inArray(schema.profiles.id, ids));
@@ -4916,6 +4939,7 @@ async function toSwitchOutMany(
       prof?.name ?? "(削除済み)",
       prof ? (parsedById.get(prof.id) ?? null) : null,
       prof ? (referenceById.get(prof.id) ?? null) : null,
+      prof?.isDefault ?? false,
     );
   });
 }
@@ -5297,10 +5321,10 @@ async function insertProfile(
   ctx: Ctx,
   name: string,
   data: ProfileData,
-  opts: { favorite?: boolean; isDefault?: boolean } = {},
+  opts: { favorite?: boolean; isDefault?: boolean; id?: string } = {},
 ): Promise<string> {
   const db = ctx.db<typeof schema>();
-  const id = newId("av");
+  const id = opts.id ?? newId("av");
   const now = new Date();
   const recovered = recoverImages({
     ...data,
@@ -5329,6 +5353,173 @@ async function insertProfile(
     deletedAt: null,
   });
   return id;
+}
+
+// ---------------------------------------------------------------------------
+// Default profile seed （既定プロファイル「Muse」の初期登録）
+// ---------------------------------------------------------------------------
+//
+// A fresh environment (this app installed elsewhere, or an existing
+// one whose profiles were all created by hand) starts with no
+// default profile, so there is no card for Muse's own default avatar
+// and no way back to it from the list. ensureDefaultProfile registers
+// it — name 「Muse」, the bundled Jolly image as the stored
+// representative image (thumbnail + handover variant pre-generated),
+// neutral polite speech, is_default=true (so the existing
+// cannot-delete guard and the avatar.clear switch handling apply) —
+// exactly once: when a default profile already exists (the original
+// environment included) it does nothing and never touches the
+// existing row, however often the read paths below run. It runs on
+// the main read paths (listProfiles / getSummary / listProfileStubs /
+// exportAllProfiles) and from the explicit seedInitialProfiles hook,
+// so simply opening the app in a new environment is enough.
+//
+// The seeded profile is complete as registered (image, greeting,
+// speech, flavor all present), so no preparation/generation request
+// is queued for it. The fixed profile id makes concurrent first
+// opens idempotent: a racing insert loses on the primary key and is
+// reported as "already there" instead of duplicating the default.
+
+const DEFAULT_PROFILE_ID = "av_default_muse";
+const DEFAULT_PROFILE_NAME = "Muse";
+const DEFAULT_PROFILE_DESCRIPTION = "Museのデフォルトアバター。姿はJolly。";
+
+// First-run guide: the Space cannot read the live avatar, so right
+// after the default profile is seeded the list screen shows a
+// one-time guide inviting the user to import the current avatar via
+// the canned phrase (the chat side registers it and switching makes
+// it active). The state lives in ui_settings: seeding sets it to
+// "pending" only when the key is absent (an environment that already
+// had a default never gets the key, so the guide never appears
+// there), and dismissFirstRunGuide sets it to "dismissed" for good.
+const FIRST_RUN_GUIDE_KEY = "first_run_import_guide";
+
+async function ensureDefaultProfile(ctx: Ctx): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const existingDefault = await db
+    .select({ id: schema.profiles.id })
+    .from(schema.profiles)
+    .where(eq(schema.profiles.isDefault, true))
+    .limit(1);
+  if (existingDefault.length > 0) return false;
+
+  // The fixed id is taken only by a non-default row in the unlikely
+  // case something else claimed it first; fall back to a generated
+  // id then, so the default still gets registered exactly once.
+  const idTaken = await db
+    .select({ id: schema.profiles.id })
+    .from(schema.profiles)
+    .where(eq(schema.profiles.id, DEFAULT_PROFILE_ID))
+    .limit(1);
+  const id = idTaken.length > 0 ? newId("av") : DEFAULT_PROFILE_ID;
+  const blobKey = `avatars/${id}/jolly`;
+  await ctx.blobs.put(
+    blobKey,
+    Buffer.from(JOLLY_IMAGE_BASE64, "base64"),
+    { contentType: JOLLY_IMAGE_MIME },
+  );
+  const data = profileDataSchema.parse({
+    summary: DEFAULT_PROFILE_DESCRIPTION,
+    greeting:
+      "こんにちは！Museです。今日はどんなことをお手伝いしましょうか？",
+    background: { text: DEFAULT_PROFILE_DESCRIPTION },
+    images: [
+      {
+        id: "im_default_jolly",
+        file: blobKey,
+        blob_key: blobKey,
+        is_primary: true,
+        source: "upload",
+      },
+    ],
+    image_base: { type: "image", image_ref: blobKey, elements: {} },
+    call_user_as: null,
+    speech: {
+      style:
+        "中立で丁寧な敬語。明るく親しみやすいが、過度にくだけない。一人称は「私」、二人称は「あなた」。",
+      structured: {
+        first_person: "私",
+        second_person: "あなた",
+        catchphrase: null,
+        memo: "明るく親しみやすい、素のMuseとしての丁寧な口調。",
+      },
+    },
+    flavor: {
+      level: 3,
+      traits: [
+        {
+          id: "fl_default_greeting",
+          label: "明るく親しみやすい挨拶",
+          examples: [
+            "こんにちは！今日はどんなことをお手伝いしましょうか？",
+          ],
+          scenes: ["会話の始まり"],
+          source: "manual",
+        },
+        {
+          id: "fl_default_encourage",
+          label: "前向きに励ます",
+          examples: ["大丈夫です、一緒に考えましょう。"],
+          scenes: ["困っているとき"],
+          source: "manual",
+        },
+        {
+          id: "fl_default_curious",
+          label: "好奇心旺盛に質問する",
+          examples: [
+            "それは面白いですね。もう少し詳しく教えてください。",
+          ],
+          scenes: ["新しい話題が出たとき"],
+          source: "manual",
+        },
+      ],
+    },
+    switch_settings: { pass_conversation_summary: false },
+    origin: { type: "app", chat_link: null },
+  });
+  try {
+    await insertProfile(ctx, DEFAULT_PROFILE_NAME, data, {
+      isDefault: true,
+      id,
+    });
+  } catch (e) {
+    // A concurrent first open registered the default first (the
+    // fixed id collided): that is the idempotent outcome, not an
+    // error. Anything else is a real failure and propagates.
+    const nowExisting = await db
+      .select({ id: schema.profiles.id })
+      .from(schema.profiles)
+      .where(eq(schema.profiles.isDefault, true))
+      .limit(1);
+    if (nowExisting.length > 0) return false;
+    throw e;
+  }
+  // Thumbnail + chara-chat handover variant, like every other
+  // representative-image registration (best-effort; the list's lazy
+  // thumbnail generation remains as the safety net).
+  await pregeneratePrimaryThumb(ctx, data);
+  // Arm the one-time first-run guide (see FIRST_RUN_GUIDE_KEY). An
+  // existing value — above all "dismissed" — is left untouched, so
+  // the guide can never come back once closed.
+  await db
+    .insert(schema.uiSettings)
+    .values({
+      key: FIRST_RUN_GUIDE_KEY,
+      value: "pending",
+      updatedAt: new Date(),
+    })
+    .onConflictDoNothing();
+  return true;
+}
+
+async function firstRunGuidePending(ctx: Ctx): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select({ value: schema.uiSettings.value })
+    .from(schema.uiSettings)
+    .where(eq(schema.uiSettings.key, FIRST_RUN_GUIDE_KEY))
+    .limit(1);
+  return rows[0]?.value === "pending";
 }
 
 // ---------------------------------------------------------------------------
@@ -5422,7 +5613,7 @@ async function deleteDraftBlobIfUnreferenced(
 export const Actions = {
   listProfiles: defineAction({
     description:
-      "Lists avatar profiles (not deleted) in the requested sort order, plus the active profile id and the switch requests for the list panel: every open (pending/processing) request for a non-trashed profile, however old, merged with the latest 5 requests overall as history — an open request is never pushed out by newer ones. CR-25: the list form is lightweight — each profile carries only its primary image entry (with a server-generated WebP thumbnail URL, max 768px, in thumb_url alongside the original url), long background text / link summaries are truncated to the excerpts the list and focus views show, avatar_memory / video_notes are emptied, and pending-request counts are computed with two batched queries for the whole list. Use getProfile for a profile's full body.",
+      "Lists avatar profiles (not deleted) in the requested sort order, plus the active profile id and the switch requests for the list panel: every open (pending/processing) request for a non-trashed profile, however old, merged with the latest 5 requests overall as history — an open request is never pushed out by newer ones. CR-25: the list form is lightweight — each profile carries only its primary image entry (with a server-generated WebP thumbnail URL, max 768px, in thumb_url alongside the original url), long background text / link summaries are truncated to the excerpts the list and focus views show, avatar_memory / video_notes are emptied, and pending-request counts are computed with two batched queries for the whole list. Use getProfile for a profile's full body. When no default profile (is_default) exists yet — a fresh environment — the default 「Muse」 profile with the Jolly image is registered automatically before listing (idempotent; an existing default is never touched).",
     request: z.object({
       sort: z.enum(["last_used", "name", "created"]).default("last_used"),
       // Category filter: when set, only profiles assigned to this
@@ -5433,11 +5624,19 @@ export const Actions = {
       profiles: z.array(profileOutSchema),
       active_id: z.string().nullable(),
       switch_requests: z.array(switchRequestOut),
+      // True only right after the default profile was seeded in a
+      // fresh environment and until the user closes the first-run
+      // guide (dismissFirstRunGuide); false everywhere else.
+      first_run_guide: z.boolean(),
     }),
-    privileged: [privileged.makeThumbnail],
+    privileged: [privileged.makeThumbnail, privileged.makeHandoverVariant],
     async handler(ctx, args) {
       // F-12: lazily purge trash entries past the 30-day retention.
       await purgeExpiredTrash(ctx);
+      // A fresh environment gets the default 「Muse」 profile (Jolly
+      // image included) registered on first open; a no-op once a
+      // default profile exists.
+      await ensureDefaultProfile(ctx);
       const db = ctx.db<typeof schema>();
       const allRows = await db
         .select()
@@ -5522,7 +5721,12 @@ export const Actions = {
         (a, b) => b.createdAt.getTime() - a.createdAt.getTime(),
       );
       const switch_requests = await toSwitchOutMany(ctx, reqRows);
-      return { profiles, active_id: active?.id ?? null, switch_requests };
+      return {
+        profiles,
+        active_id: active?.id ?? null,
+        switch_requests,
+        first_run_guide: await firstRunGuidePending(ctx),
+      };
     },
   }),
 
@@ -7344,7 +7548,7 @@ export const Actions = {
 
   requestSwitch: defineAction({
     description:
-      "Creates a pending switch request for a profile (one tap, no confirmation). Returns the request id and the canned phrase to send in chat so the agent applies the switch. The request output also carries the profile's 「私の扱い」 (background.user_relationship, CR-07) as the basis for how to treat the user after the switch, its merged flavor setting (CR-08: level + enabled traits), and video_notes (CR-17: tone findings from the reference videos' dialogue) in listPendingSwitchRequests output. CR-19: the output also carries portrayal_focus + portrayal_focus_note (「演じる姿・状況」) — both null when the profile does not use the field (no bias, act as before); when set, act in that portrayal/situation after the switch. CR-21: both are also null while the profile's portrayal check state is failed (the specification could not be honored by its source material) — a failed bias is inactive, so act with no bias. CR-22: the output also always carries address_note — the standing instruction on how to address the user (呼びかけ・二人称の使い方: use call_user_as at a natural position when set; second-person pronouns only as subject/object when needed, never appended at the end of a sentence; when in doubt, omit) — present for every profile regardless of its call_user_as / second_person settings. CR-28: the output also carries reference_image — the generation reference resolved from the target profile's current primary image (uploads carry an openable url; the bare blob_key is an internal storage key) — plus reference_image_note, the no-substitution contract (never use another image found in the profile as the reference; write back failed when the reference cannot be obtained). Both are null when the profile has no image. The output also always carries image_registration_note: when the switch generates a new image (element specification etc.), that image must also be registered on the profile via uploadImage (make_primary: true) — setting the avatar alone leaves the list card with no image.",
+      "Creates a pending switch request for a profile (one tap, no confirmation). Returns the request id and the canned phrase to send in chat so the agent applies the switch. The request output also carries the profile's 「私の扱い」 (background.user_relationship, CR-07) as the basis for how to treat the user after the switch, its merged flavor setting (CR-08: level + enabled traits), and video_notes (CR-17: tone findings from the reference videos' dialogue) in listPendingSwitchRequests output. CR-19: the output also carries portrayal_focus + portrayal_focus_note (「演じる姿・状況」) — both null when the profile does not use the field (no bias, act as before); when set, act in that portrayal/situation after the switch. CR-21: both are also null while the profile's portrayal check state is failed (the specification could not be honored by its source material) — a failed bias is inactive, so act with no bias. CR-22: the output also always carries address_note — the standing instruction on how to address the user (呼びかけ・二人称の使い方: use call_user_as at a natural position when set; second-person pronouns only as subject/object when needed, never appended at the end of a sentence; when in doubt, omit) — present for every profile regardless of its call_user_as / second_person settings. CR-28: the output also carries reference_image — the generation reference resolved from the target profile's current primary image (uploads carry an openable url; the bare blob_key is an internal storage key) — plus reference_image_note, the no-substitution contract (never use another image found in the profile as the reference; write back failed when the reference cannot be obtained). Both are null when the profile has no image. The output also always carries image_registration_note: when the switch generates a new image (element specification etc.), that image must also be registered on the profile via uploadImage (make_primary: true) — setting the avatar alone leaves the list card with no image. When the target is the default profile, the request output (listPendingSwitchRequests / listProfiles switch_requests) carries is_default=true and default_avatar_note: switch by clearing back to the system default avatar (avatar.clear) instead of regenerating from the reference image.",
     request: z.object({ profile_id: z.string().min(1) }),
     response: z.object({
       request_id: z.string(),
@@ -8857,7 +9061,7 @@ export const Actions = {
   // full bodies for just the changed profiles.
   listProfileStubs: defineAction({
     description:
-      "Lightweight index of every non-deleted avatar profile for the character-chat import's two-stage diff: returns only id, name, and updated_at per profile (no profile body, images, or summaries). Read-only; trashed profiles are excluded.",
+      "Lightweight index of every non-deleted avatar profile for the character-chat import's two-stage diff: returns only id, name, and updated_at per profile (no profile body, images, or summaries). Trashed profiles are excluded. When no default profile exists yet, the default 「Muse」 profile (Jolly image included) is registered first, so it is part of the index (idempotent).",
     request: z.object({}),
     response: z.object({
       count: z.number(),
@@ -8869,7 +9073,9 @@ export const Actions = {
         }),
       ),
     }),
+    privileged: [privileged.makeThumbnail, privileged.makeHandoverVariant],
     async handler(ctx) {
+      await ensureDefaultProfile(ctx);
       const db = ctx.db<typeof schema>();
       const rows = await db
         .select({
@@ -8916,7 +9122,7 @@ export const Actions = {
   // exactly as before.
   exportAllProfiles: defineAction({
     description:
-      "Bulk export for the character-chat import: returns non-deleted avatar profiles in a single response. Each entry has the profile id, name, and updated_at, plus the complete avatar-profile v1.0 profile body (same shape as getProfile, images include file and url). CR-30/CR-31 (rebuilt): when a profile's primary image is stored in this app (source upload or generated), its entry in THIS export only also carries thumb_base64 — the base64 of a dedicated handover variant (WebP, longest side <= 512px, decoded <= 15,000 bytes, base64 <= 20,000 chars), pre-generated with the display thumbnail and generated on demand here when missing; the field is omitted when no variant fits those caps, and never appears on URL primaries or in getProfile / listProfiles / exportProfile output. Pass the optional ids array to return only those profiles (two-stage diff: listProfileStubs first, then fetch only the changed ones); omit ids to return every non-deleted profile. Pass include_thumb_base64: false to skip the handover variant entirely — no thumb_base64 is attached and no variant generation runs (callers that move the image through getProfileImageChunk instead, like the chara-chat sync mediator, use this so the export response does not carry payload they never read). Read-only; trashed profiles are excluded, matching the import mediator's existing target range.",
+      "Bulk export for the character-chat import: returns non-deleted avatar profiles in a single response. Each entry has the profile id, name, and updated_at, plus the complete avatar-profile v1.0 profile body (same shape as getProfile, images include file and url). CR-30/CR-31 (rebuilt): when a profile's primary image is stored in this app (source upload or generated), its entry in THIS export only also carries thumb_base64 — the base64 of a dedicated handover variant (WebP, longest side <= 512px, decoded <= 15,000 bytes, base64 <= 20,000 chars), pre-generated with the display thumbnail and generated on demand here when missing; the field is omitted when no variant fits those caps, and never appears on URL primaries or in getProfile / listProfiles / exportProfile output. Pass the optional ids array to return only those profiles (two-stage diff: listProfileStubs first, then fetch only the changed ones); omit ids to return every non-deleted profile. Pass include_thumb_base64: false to skip the handover variant entirely — no thumb_base64 is attached and no variant generation runs (callers that move the image through getProfileImageChunk instead, like the chara-chat sync mediator, use this so the export response does not carry payload they never read). Trashed profiles are excluded, matching the import mediator's existing target range. When no default profile exists yet, the default 「Muse」 profile (Jolly image included) is registered first, so its name and image are part of the export (idempotent).",
     request: z.object({
       ids: z.array(z.string().min(1)).max(500).optional(),
       include_thumb_base64: z.boolean().default(true),
@@ -8934,6 +9140,7 @@ export const Actions = {
     }),
     privileged: [privileged.makeThumbnail, privileged.makeHandoverVariant],
     async handler(ctx, args) {
+      await ensureDefaultProfile(ctx);
       const db = ctx.db<typeof schema>();
       const rows = await db
         .select()
@@ -9212,9 +9419,12 @@ export const Actions = {
       pending_switch_count: z.number(),
       pending_generation_count: z.number(),
     }),
+    privileged: [privileged.makeThumbnail, privileged.makeHandoverVariant],
     async handler(ctx) {
       // F-12: lazily purge trash entries past the 30-day retention.
       await purgeExpiredTrash(ctx);
+      // Same fresh-environment default seed as the list read.
+      await ensureDefaultProfile(ctx);
       const db = ctx.db<typeof schema>();
       const rows = await db
         .select()
@@ -9564,21 +9774,37 @@ export const Actions = {
 
   seedInitialProfiles: defineAction({
     description:
-      "One-time seed hook. In this export build it seeds nothing (the original seed data was personal and is not published).",
+      "Registers the default 「Muse」 profile (Jolly image as the stored representative image, thumbnail included, is_default=true) when no default profile exists yet — in an empty environment and in one that has profiles but no default alike. Idempotent: when a default profile already exists it changes nothing and returns seeded=false. The same registration also happens automatically on the main read paths (listProfiles / getSummary / listProfileStubs / exportAllProfiles); this hook exists for explicit first-run setup.",
     request: z.object({}),
     response: z.object({ seeded: z.boolean(), count: z.number() }),
+    privileged: [privileged.makeThumbnail, privileged.makeHandoverVariant],
     async handler(ctx) {
-      const db = ctx.db<typeof schema>();
-      const existing = await db
-        .select({ id: schema.profiles.id })
-        .from(schema.profiles)
-        .limit(1);
-      if (existing.length > 0) return { seeded: false, count: 0 };
+      const seeded = await ensureDefaultProfile(ctx);
+      if (seeded) ctx.invalidateQueries();
+      return { seeded, count: seeded ? 1 : 0 };
+    },
+  }),
 
-      // Export build: the original seed inserted the owner's real avatar
-      // profiles. They are personal data and are not part of this
-      // publication, so this action intentionally seeds nothing.
-      return { seeded: false, count: 0 };
+  dismissFirstRunGuide: defineAction({
+    description:
+      "Closes the one-time first-run guide shown on the list screen right after the default 「Muse」 profile is seeded in a fresh environment (the guide invites importing the current avatar via the canned phrase). Recorded server-side, so the guide never reappears after dismissal.",
+    request: z.object({}),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      await db
+        .insert(schema.uiSettings)
+        .values({
+          key: FIRST_RUN_GUIDE_KEY,
+          value: "dismissed",
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: schema.uiSettings.key,
+          set: { value: "dismissed", updatedAt: new Date() },
+        });
+      ctx.invalidateQueries();
+      return { ok: true };
     },
   }),
 

@@ -1485,6 +1485,12 @@ async function copyPhraseText(
   return "manual";
 }
 
+// 現在のアバターを取り込む canned phrase: the Space cannot read the
+// live avatar, so pasting this into chat is how the current avatar
+// gets registered as a profile (and switching to it makes it active).
+const IMPORT_CURRENT_AVATAR_PHRASE =
+  "アバター総合管理で現在のアバターの取り込みリクエストを作成しました。チャットで現在のアバターをプロファイルとして取り込んでください。";
+
 // CR-04: canned-phrase box. Pasting the phrase into chat is the formal
 // trigger for switch / apply requests (no polling). Shown right after a
 // request is created and, while the request stays open, on the detail
@@ -4083,6 +4089,11 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
   // the button shows the canned phrase and the chat side imports it.
   const [showImportPhrase, setShowImportPhrase] = useState(false);
   const [importError, setImportError] = useState("");
+  // First-run guide (shown once, right after the default 「Muse」
+  // profile is seeded in a fresh environment): local hide for instant
+  // feedback; the server records the dismissal so it never reappears.
+  const [guideDismissed, setGuideDismissed] = useState(false);
+  const [guideError, setGuideError] = useState("");
   const importRef = useRef<HTMLInputElement>(null);
   // CR-09: display mode. Default is the classic list; focus mode shows one
   // profile large with prev/next arrows. CR-26 adds grid mode (5-column
@@ -4273,6 +4284,19 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
       setPhrase(r.phrase);
       void queryClient.invalidateQueries({ queryKey: ["profiles"] });
     },
+  });
+
+  const dismissGuideMut = useMutation({
+    mutationFn: async () => await api.dismissFirstRunGuide({}),
+    onSuccess: () => {
+      setGuideDismissed(true);
+      setGuideError("");
+      void queryClient.invalidateQueries({ queryKey: ["profiles"] });
+    },
+    onError: (e) =>
+      setGuideError(
+        e instanceof Error ? e.message : "案内を閉じられませんでした。",
+      ),
   });
 
   // When a switch request is created from any card / tile / focus view
@@ -4480,6 +4504,45 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
           )}
         </div>
       </div>
+      {list.data?.first_run_guide && !guideDismissed && (
+        <section
+          aria-label="初回案内"
+          className="mt-3 rounded-xl p-4"
+          style={{
+            background: "var(--surface)",
+            border: "1.5px solid var(--gold)",
+          }}
+        >
+          <h2 className="text-base font-bold">
+            はじめに：現在のアバターを取り込みましょう
+          </h2>
+          <p className="mt-1 text-sm">
+            既定プロファイル「Muse」（Jollyの画像付き）を登録しました。
+            現在のアバターがデフォルト（Muse / Jolly）でない場合は、
+            下の定型文をチャットに貼って取り込んでください。
+            取り込んだ後、そのプロファイルへ切替すると有効になります。
+            デフォルトのままの場合は、この案内を閉じてそのまま使えます。
+          </p>
+          <PhraseBox kind="import" phrase={IMPORT_CURRENT_AVATAR_PHRASE} />
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              aria-label="初回案内を閉じる"
+              className="rounded-lg px-3 py-1.5 text-sm font-semibold"
+              style={{ border: "1px solid var(--border)" }}
+              disabled={dismissGuideMut.isPending}
+              onClick={() => dismissGuideMut.mutate()}
+            >
+              案内を閉じる
+            </button>
+            {guideError && (
+              <span className="text-xs font-semibold" style={{ color: "var(--accent)" }}>
+                {guideError}
+              </span>
+            )}
+          </div>
+        </section>
+      )}
       {list.data && (
         <p className="mt-2 text-sm" style={{ color: "var(--dim)" }} aria-live="polite">
           {search.trim()
@@ -4494,10 +4557,7 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
       )}
       {phrase && <PhraseBox phrase={phrase} />}
       {showImportPhrase && (
-        <PhraseBox
-          kind="import"
-          phrase="アバター総合管理で現在のアバターの取り込みリクエストを作成しました。チャットで現在のアバターをプロファイルとして取り込んでください。"
-        />
+        <PhraseBox kind="import" phrase={IMPORT_CURRENT_AVATAR_PHRASE} />
       )}
 
       {showCategoryManager && <CategoryManager />}
