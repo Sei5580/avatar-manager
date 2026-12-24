@@ -1896,7 +1896,7 @@ function AutoGenPreviewResult({
       )}
       {str(parsed.video_notes) && (
         <div>
-          <p className="font-semibold">行動・態度の補足</p>
+          <p className="font-semibold">動画メモ</p>
           <p className="whitespace-pre-wrap break-words">{str(parsed.video_notes)}</p>
         </div>
       )}
@@ -8225,7 +8225,7 @@ function DetailView({
                 </p>
                 {profile.background.video_notes && (
                   <>
-                    <p className="mt-2 text-sm font-semibold">行動・態度の補足</p>
+                    <p className="mt-2 text-sm font-semibold">動画メモ</p>
                     <p className="mt-1 rounded-lg p-3 text-sm whitespace-pre-wrap" style={{ background: "var(--surface-alt)" }}>{profile.background.video_notes}</p>
                   </>
                 )}
@@ -8244,7 +8244,7 @@ function DetailView({
         {(profile.background.video_urls ?? []).length === 0 &&
           profile.background.video_notes && (
             <div className="mt-3">
-              <p className="text-sm font-semibold">行動・態度の補足</p>
+              <p className="text-sm font-semibold">動画メモ</p>
               <p className="mt-1 rounded-lg p-3 text-sm whitespace-pre-wrap" style={{ background: "var(--surface-alt)" }}>{profile.background.video_notes}</p>
             </div>
           )}
