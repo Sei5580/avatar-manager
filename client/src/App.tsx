@@ -33,6 +33,7 @@ type Tuning = Profile["speech"]["tuning"];
 type SpeechSources = Profile["speech"]["sources"];
 type SpeechSource = "auto" | "manual" | null;
 type FlavorTrait = Profile["flavor"]["traits"][number];
+type CharacterRelation = Profile["character_relations"][number];
 
 // CR-08: 反応・振る舞いの特徴（キャラクターらしさ）の量バーの段階説明。
 // 0=出さない、1〜2=ここぞの場面だけ、3=節目に自然に（デフォルト）、4〜5=頻繁に。
@@ -331,6 +332,9 @@ type FormState = {
   // CR-19: 「演じる時期・状況」 (background.portrayal_focus) — optional.
   // Empty = unused: no bias anywhere, exactly as before.
   portrayalFocus: string;
+  // 他キャラとの関係 (character_relations) — edited in the edit form
+  // (人物設定の直下、折りたたみ内); array order is the saved order.
+  characterRelations: CharacterRelation[];
   callUserAs: string;
   speechStyle: string;
   // CR-06 structured speech fields + per-field source (auto/manual).
@@ -406,6 +410,7 @@ function emptyForm(): FormState {
     bgVideoUrls: [],
     userRelationship: "",
     portrayalFocus: "",
+    characterRelations: [],
     callUserAs: "",
     speechStyle: "",
     speechFirstPerson: "",
@@ -444,6 +449,7 @@ function formFromProfile(p: Profile): FormState {
     bgVideoUrls: [...(p.background.video_urls ?? [])],
     userRelationship: p.background.user_relationship ?? "",
     portrayalFocus: p.background.portrayal_focus ?? "",
+    characterRelations: (p.character_relations ?? []).map((r) => ({ ...r })),
     callUserAs: p.call_user_as ?? "",
     speechStyle: p.speech.style ?? "",
     speechFirstPerson: p.speech.structured.first_person ?? "",
@@ -473,12 +479,21 @@ function formFromProfile(p: Profile): FormState {
   };
 }
 
+// Rows whose target was never chosen are dropped on save; every other
+// row is kept verbatim (including an empty attitude and the auxiliary
+// target_character_id carried from the other app), in form order.
+function normalizedCharacterRelations(f: FormState): CharacterRelation[] {
+  return (f.characterRelations ?? [])
+    .filter((r) => r.target_name.trim())
+    .map((r) => ({ ...r }));
+}
+
 function formToData(f: FormState, existing?: Profile) {
   return {
     summary: f.summary.trim(),
     greeting: f.greeting ?? "",
     greeting_source: existing?.greeting_source ?? null,
-    character_relations: existing?.character_relations ?? [],
+    character_relations: normalizedCharacterRelations(f),
     preparation: existing?.preparation ?? {
       image: "none" as const,
       link_summary: "none" as const,
@@ -2909,6 +2924,7 @@ function ProfileFormFields({
   backgroundRegenNote = false,
   appearanceSlot,
   categorySlot,
+  relationsSlot,
   optionsSlot,
   imageUrl,
   onImageUrlChange,
@@ -2936,6 +2952,9 @@ function ProfileFormFields({
   // option items such as the chara-chat sync toggle (section 4).
   appearanceSlot?: ReactNode;
   categorySlot?: ReactNode;
+  // 他キャラとの関係の編集UI（編集画面のみが渡す）。人物設定の
+  // 直下、折りたたみの中に置く。
+  relationsSlot?: ReactNode;
   optionsSlot?: ReactNode;
   // 画像URL指定は参考資料セクションに置く（作成画面のみが渡す。編集画面
   // では画像の追加・差し替えは詳細画面側の既存UIが担うため渡さない）。
@@ -3051,6 +3070,32 @@ function ProfileFormFields({
             <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>人物設定を変えたら、「自動生成」で口調・挨拶の例・反応・振る舞いの特徴を作り直せます（保存だけでは作り直されません）。</p>
           )}
         </div>
+        {/* 他キャラとの関係（手動入力）: 人物設定の直下に置くが、
+            アバター管理側では重要度が低いので折りたたみに入れて
+            初期状態は閉じておく。展開すれば従来通り編集できる。 */}
+        {relationsSlot && (
+          <details
+            id="relations-editor-section"
+            className="scroll-mt-4 rounded-xl p-3"
+            style={{ border: "1.5px solid var(--teal)", background: "var(--surface)" }}
+          >
+            <summary
+              aria-label="他キャラとの関係を展開する"
+              className="flex cursor-pointer flex-wrap items-baseline gap-x-2"
+            >
+              <span className="font-display text-base font-bold">他キャラとの関係</span>
+              <span className="text-xs font-semibold" style={{ color: "var(--dim)" }}>
+                手動入力
+              </span>
+              {form.characterRelations.length > 0 && (
+                <span className="text-xs font-semibold" style={{ color: "var(--dim)" }}>
+                  {form.characterRelations.length}件
+                </span>
+              )}
+            </summary>
+            <div className="mt-3">{relationsSlot}</div>
+          </details>
+        )}
         <div>
           <label htmlFor="f-user-relationship" className="text-sm font-semibold">私との関係（任意）</label>
           <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>このキャラクターから見た、あなたとの関係です。空欄なら人物設定から決まります。</p>
@@ -4403,6 +4448,347 @@ function CategoryChips({ paths }: { paths: string[][] }) {
         </span>
       ))}
     </span>
+  );
+}
+
+// 他キャラとの関係の編集UI（編集フォーム内）。相手の選択肢は
+// キャラチャットと同じ並び: カテゴリ名を見出し（optgroup）にして、
+// 編集中キャラと同じカテゴリの区画を優先して上に出し、各区画内は
+// 五十音順。複数カテゴリの相手は各区画に現れ、カテゴリが無い相手は
+// 「未分類」区画へ入る（未分類は最後。ただし編集中キャラ自身が
+// 未分類の時は同じカテゴリとして先頭）。自分自身は選択肢から除き、
+// 既に追加済みの相手は選択不可にして重複を防ぐ。選択肢に無い既存の
+// 相手名（改名・削除された等）は勝手にリセットせず
+// 「（未登録）名前」の一時選択肢として保持する。並び替えは↑↓で、
+// 配列順がそのまま保存・書き出しの順になる。削除は関係文が空の行は
+// 確認なしで即削除し、入っている行のみ確認を出す。変更は保存する
+// まで反映されない（既存フォームの形）。
+function CharacterRelationsEditor({
+  relations,
+  onChange,
+  selfId,
+  selfCategoryIds,
+}: {
+  relations: CharacterRelation[];
+  onChange: (relations: CharacterRelation[]) => void;
+  selfId: string;
+  selfCategoryIds: string[];
+}) {
+  const profilesQuery = useQuery({
+    queryKey: ["profiles", "name", ""],
+    queryFn: () => api.listProfiles({ sort: "name" }),
+  });
+  const categoriesQuery = useQuery({
+    queryKey: ["categories"],
+    queryFn: () => api.listCategories({}),
+  });
+  const [confirmDeleteIndex, setConfirmDeleteIndex] = useState<number | null>(
+    null,
+  );
+  const inputCls = "w-full rounded-lg px-3 py-2 text-sm";
+  const inputStyle = {
+    background: "var(--surface)",
+    border: "1px solid var(--border)",
+  };
+
+  const candidates = (profilesQuery.data?.profiles ?? [])
+    .filter((p) => p.id !== selfId)
+    .map((p) => ({ id: p.id, name: p.name, category_ids: p.category_ids }));
+  const candidateNames = new Set(candidates.map((c) => c.name));
+
+  const groups = (() => {
+    const categories = categoriesQuery.data?.categories ?? [];
+    const categoryIds = new Set(categories.map((c) => c.id));
+    const byCategory = new Map<string, typeof candidates>();
+    const unclassified: typeof candidates = [];
+    for (const c of candidates) {
+      const assigned = [...new Set(c.category_ids)].filter((id) =>
+        categoryIds.has(id),
+      );
+      if (assigned.length === 0) {
+        unclassified.push(c);
+      } else {
+        for (const id of assigned) {
+          const arr = byCategory.get(id) ?? [];
+          arr.push(c);
+          byCategory.set(id, arr);
+        }
+      }
+    }
+    const byGojuon = (
+      a: (typeof candidates)[number],
+      b: (typeof candidates)[number],
+    ) => {
+      const byName = a.name.localeCompare(b.name, "ja");
+      return byName !== 0 ? byName : a.id.localeCompare(b.id);
+    };
+    const selfCategoryIdSet = new Set(selfCategoryIds);
+    const sections = flattenCategoryTree(categories)
+      .filter(({ id }) => (byCategory.get(id)?.length ?? 0) > 0)
+      .map(({ id, label }) => ({
+        key: `cat-${id}`,
+        label,
+        sameCategory: selfCategoryIdSet.has(id),
+        chars: [...(byCategory.get(id) ?? [])].sort(byGojuon),
+      }));
+    const ordered = [
+      ...sections.filter((sec) => sec.sameCategory),
+      ...sections.filter((sec) => !sec.sameCategory),
+    ];
+    if (unclassified.length > 0) {
+      const section = {
+        key: "cat-none",
+        label: "未分類",
+        sameCategory: selfCategoryIds.length === 0,
+        chars: [...unclassified].sort(byGojuon),
+      };
+      if (section.sameCategory) ordered.unshift(section);
+      else ordered.push(section);
+    }
+    return ordered;
+  })();
+
+  const updateRelation = (idx: number, patch: Partial<CharacterRelation>) =>
+    onChange(relations.map((r, i) => (i === idx ? { ...r, ...patch } : r)));
+  const moveRelation = (idx: number, direction: -1 | 1) => {
+    const target = idx + direction;
+    if (target < 0 || target >= relations.length) return;
+    const next = [...relations];
+    const [moved] = next.splice(idx, 1);
+    if (!moved) return;
+    next.splice(target, 0, moved);
+    setConfirmDeleteIndex(null);
+    onChange(next);
+  };
+  const deleteRelation = (idx: number) => {
+    setConfirmDeleteIndex(null);
+    onChange(relations.filter((_, j) => j !== idx));
+  };
+
+  return (
+    <div className="space-y-3">
+      <p className="text-xs" style={{ color: "var(--dim)" }}>
+        特定の相手に対する関係性・呼び方・接し方を設定します。既定では同席するグループチャットや小説でのみ反映されます。変更は下の保存ボタンで保存されます。
+      </p>
+      {profilesQuery.isPending || categoriesQuery.isPending ? (
+        <p className="text-sm" style={{ color: "var(--dim)" }}>
+          読み込み中…
+        </p>
+      ) : (
+        <>
+          {relations.length === 0 && (
+            <p className="text-sm" style={{ color: "var(--dim)" }}>
+              未設定です。「＋ 相手を追加」から追加できます。
+            </p>
+          )}
+          {relations.map((r, i) => {
+            const isUnregistered =
+              r.target_name.trim() !== "" && !candidateNames.has(r.target_name);
+            const addedElsewhere = new Set(
+              relations
+                .filter((_, j) => j !== i)
+                .map((other) => other.target_name)
+                .filter((name) => name.trim() !== ""),
+            );
+            return (
+              <div
+                key={i}
+                className="space-y-2 rounded-xl p-3"
+                style={{
+                  background: "var(--surface-alt)",
+                  border: "1px solid var(--border)",
+                }}
+              >
+                <div className="flex items-center gap-1.5">
+                  <select
+                    aria-label={`他キャラとの関係${i + 1}の相手`}
+                    className="min-w-0 flex-1 rounded-lg px-3 py-2 text-sm"
+                    style={inputStyle}
+                    value={r.target_name}
+                    onChange={(e) => {
+                      const nextName = e.target.value;
+                      updateRelation(i, {
+                        target_name: nextName,
+                        // 相手を変えたら他アプリ側の補助IDは引き継がない。
+                        // 同じ相手を選び直した場合は元のIDを保持する。
+                        target_character_id:
+                          nextName === r.target_name
+                            ? (r.target_character_id ?? null)
+                            : null,
+                      });
+                    }}
+                  >
+                    <option value="">相手を選択</option>
+                    {isUnregistered && (
+                      <option value={r.target_name}>
+                        （未登録）{r.target_name}
+                      </option>
+                    )}
+                    {groups.map((group) => (
+                      <optgroup key={group.key} label={group.label}>
+                        {group.chars.map((c) => (
+                          <option
+                            key={`${group.key}-${c.id}`}
+                            value={c.name}
+                            disabled={addedElsewhere.has(c.name)}
+                          >
+                            {c.name}
+                            {addedElsewhere.has(c.name) ? "（追加済み）" : ""}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    aria-label={`他キャラとの関係${i + 1}を上へ移動`}
+                    disabled={i === 0}
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-base font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-30"
+                    style={{
+                      border: "1.5px solid var(--border)",
+                      background: "var(--surface)",
+                    }}
+                    onClick={() => moveRelation(i, -1)}
+                  >
+                    ↑
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`他キャラとの関係${i + 1}を下へ移動`}
+                    disabled={i === relations.length - 1}
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-base font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-30"
+                    style={{
+                      border: "1.5px solid var(--border)",
+                      background: "var(--surface)",
+                    }}
+                    onClick={() => moveRelation(i, 1)}
+                  >
+                    ↓
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`他キャラとの関係${i + 1}を削除`}
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-base font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98]"
+                    style={{
+                      border: "1.5px solid var(--accent)",
+                      color: "var(--accent)",
+                      background: "var(--surface)",
+                    }}
+                    onClick={() => {
+                      if (r.attitude.trim()) setConfirmDeleteIndex(i);
+                      else deleteRelation(i);
+                    }}
+                  >
+                    ×
+                  </button>
+                </div>
+                {confirmDeleteIndex === i && (
+                  <div
+                    className="flex flex-wrap items-center gap-2 rounded-lg p-2"
+                    style={{
+                      background: "var(--surface)",
+                      border: "1.5px solid var(--gold)",
+                    }}
+                    role="alert"
+                  >
+                    <span className="text-sm font-semibold">
+                      「{r.target_name || "相手未選択"}」との関係を削除しますか？
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={`他キャラとの関係${i + 1}の削除を確定する`}
+                      className="rounded-lg px-3 py-1.5 text-sm font-bold text-white"
+                      style={{ background: "var(--accent)" }}
+                      onClick={() => deleteRelation(i)}
+                    >
+                      削除する
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`他キャラとの関係${i + 1}の削除をやめる`}
+                      className="rounded-lg px-3 py-1.5 text-sm font-semibold"
+                      style={{
+                        border: "1px solid var(--border)",
+                        background: "var(--surface)",
+                      }}
+                      onClick={() => setConfirmDeleteIndex(null)}
+                    >
+                      やめる
+                    </button>
+                  </div>
+                )}
+                <div>
+                  <label
+                    htmlFor={`relation-attitude-${i}`}
+                    className="text-sm font-semibold"
+                  >
+                    関係性・呼び方・接し方
+                  </label>
+                  <textarea
+                    id={`relation-attitude-${i}`}
+                    aria-label={`他キャラとの関係${i + 1}の接し方`}
+                    className={`${inputCls} mt-1`}
+                    style={inputStyle}
+                    rows={2}
+                    maxLength={2000}
+                    value={r.attitude}
+                    placeholder="関係性・呼び方・接し方・口調の違い（例：敬愛する主君。「殿」と呼び、常に敬語で話す）"
+                    onChange={(e) =>
+                      updateRelation(i, { attitude: e.target.value })
+                    }
+                  />
+                </div>
+                <label className="flex min-h-9 items-start gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    aria-label={`他キャラとの関係${i + 1}を常時含む`}
+                    className="mt-0.5 h-5 w-5 shrink-0"
+                    checked={r.always_include}
+                    onChange={(e) =>
+                      updateRelation(i, { always_include: e.target.checked })
+                    }
+                  />
+                  <span>
+                    <span className="font-semibold">
+                      常時含む（相手が不在でも設定に含める）
+                    </span>
+                    <span
+                      className="block text-xs"
+                      style={{ color: "var(--dim)" }}
+                    >
+                      主君・家族・相棒など、その場に居なくても常に前提としたい相手向け
+                    </span>
+                  </span>
+                </label>
+              </div>
+            );
+          })}
+          <button
+            type="button"
+            aria-label="他キャラとの関係の相手を追加"
+            disabled={relations.length >= 50}
+            className="rounded-lg px-3 py-2 text-sm font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
+            style={{
+              border: "1.5px solid var(--border)",
+              background: "var(--surface-alt)",
+            }}
+            onClick={() =>
+              onChange([
+                ...relations,
+                {
+                  target_name: "",
+                  target_character_id: null,
+                  attitude: "",
+                  always_include: false,
+                },
+              ])
+            }
+          >
+            ＋ 相手を追加
+          </button>
+        </>
+      )}
+    </div>
   );
 }
 
@@ -6940,6 +7326,13 @@ function DetailView({
       // actually clear (otherwise the server preserves them, D-02 rule).
       if ((profile.flavor?.traits ?? []).length > 0 && f.flavorTraits.filter((t) => t.label.trim()).length === 0)
         allowClear.push("flavor_traits");
+      // 他キャラとの関係を全て消した場合は実際に消す（サーバー側の
+      // 保持ルールへの明示。空のペイロードだけでは消えない）。
+      if (
+        (profile.character_relations ?? []).length > 0 &&
+        normalizedCharacterRelations(f).length === 0
+      )
+        allowClear.push("character_relations");
       // CR-10: a theme color the user changed (or returned to automatic)
       // in this form must actually apply — the server otherwise protects
       // a stored manual color from any non-manual payload.
@@ -7855,24 +8248,6 @@ function DetailView({
               <p className="mt-1 rounded-lg p-3 text-sm whitespace-pre-wrap" style={{ background: "var(--surface-alt)" }}>{profile.background.video_notes}</p>
             </div>
           )}
-        {(profile.character_relations ?? []).length > 0 && (
-          <div className="mt-3">
-            <p className="text-sm font-semibold">他キャラとの関係</p>
-            <ul className="mt-1 space-y-2">
-              {profile.character_relations.map((r, i) => (
-                <li key={`${r.target_name}-${i}`} className="rounded-lg p-3 text-sm" style={{ background: "var(--surface-alt)" }}>
-                  <span className="font-semibold">{r.target_name}</span>
-                  {r.always_include && (
-                    <span className="ml-2 text-xs" style={{ color: "var(--dim)" }}>常に反映</span>
-                  )}
-                  {r.attitude && (
-                    <span className="block mt-1 whitespace-pre-wrap">{r.attitude}</span>
-                  )}
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
             {profile.preparation.status === "needs_attention" && (
               <div className="mt-3 rounded-lg p-3" style={{ border: "1.5px solid var(--accent)" }} aria-label="失敗した項目">
                 <p className="text-sm font-bold" style={{ color: "var(--accent)" }}>失敗した項目</p>
@@ -8249,6 +8624,16 @@ function DetailView({
                   profile={profile}
                   selected={categoryIds}
                   onChange={setCategoryIds}
+                />
+              }
+              relationsSlot={
+                <CharacterRelationsEditor
+                  relations={form.characterRelations ?? []}
+                  onChange={(characterRelations) =>
+                    setForm({ ...form, characterRelations })
+                  }
+                  selfId={profile.id}
+                  selfCategoryIds={categoryIds}
                 />
               }
               optionsSlot={
