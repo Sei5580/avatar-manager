@@ -1,5 +1,5 @@
-// Natural-language assembly of the element specification (要素指定)
-// for image generation (2026-12-22, user decision: 要素指定を自然な
+// Natural-language assembly of the element specification (外見の特徴)
+// for image generation (2026-12-22, user decision: 外見の特徴を自然な
 // 文章に組み立ててから渡す).
 //
 // The in-app generation agent used to receive the elements as an item
