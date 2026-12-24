@@ -1,9 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
+// Muse's default avatar image (Jolly), bundled with the client.
+// Shown as a display-only fallback for the is_default profile when it
+// has no image of its own; stored profile data is never changed.
+import jollyImage from "./assets/jolly.jpg";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -24,12 +28,12 @@ type SpeechSource = "auto" | "manual" | null;
 type FlavorTrait = Profile["flavor"]["traits"][number];
 
 // CR-08: フレーバー（キャラクターらしさ）の量バーの段階説明。
-// 0=出さない、1〜2=ここぞの場面だけ、3=節目に自然に（既定）、4〜5=頻繁に。
+// 0=出さない、1〜2=ここぞの場面だけ、3=節目に自然に（デフォルト）、4〜5=頻繁に。
 export const FLAVOR_LEVEL_DESCRIPTIONS: Record<number, string> = {
   0: "出さない（用件だけの応対になります）",
   1: "ここぞの場面だけ（ごく控えめ）",
   2: "ここぞの場面だけ",
-  3: "節目に自然に（既定）",
+  3: "節目に自然に（デフォルト）",
   4: "頻繁に出す",
   5: "頻繁に出す（強め）",
 };
@@ -62,37 +66,7 @@ export function flavorFrequencyIsCustom(
   return trait.frequency != null && trait.frequency !== globalLevel;
 }
 
-export function FlavorEffectiveBadge({
-  trait,
-  globalLevel,
-}: {
-  trait: { frequency?: number | null };
-  globalLevel: number;
-}) {
-  const eff = effectiveFlavorFrequency(trait, globalLevel);
-  const custom = trait.frequency != null;
-  const differs = custom && eff !== globalLevel;
-  if (!custom) {
-    return (
-      <span
-        className="inline-block rounded-full px-2 py-0.5 text-xs font-semibold"
-        style={{ border: "1px solid var(--border)", color: "var(--dim)" }}
-      >
-        頻度: 全体に従う（実効 {eff}/5）
-      </span>
-    );
-  }
-  return (
-    <span
-      className="inline-block rounded-full px-2 py-0.5 text-xs font-bold text-white"
-      style={{ background: differs ? "var(--gold)" : "var(--teal)" }}
-    >
-      頻度: 個別 {eff}/5{differs ? `（全体 ${globalLevel} と異なる）` : "（個別設定）"}
-    </span>
-  );
-}
-
-// CR-10: テーマカラー — mirrors the server-side acquisition rules.
+// CR-10: カードの色 — mirrors the server-side acquisition rules.
 // "auto" = acquired from the representative image's dominant color
 // (extractDominantColor below) or inferred from the appearance elements;
 // "manual" = picked by the user (never overwritten by image changes);
@@ -265,7 +239,7 @@ function ThemeSourceBadge({ source }: { source: ThemeColorSource }) {
         className="inline-block rounded-full px-2 py-0.5 text-xs font-bold text-white"
         style={{ background: "var(--gold)" }}
       >
-        手動指定
+        手で指定
       </span>
     );
   }
@@ -284,40 +258,53 @@ function ThemeSourceBadge({ source }: { source: ThemeColorSource }) {
       className="inline-block rounded-full px-2 py-0.5 text-xs font-semibold"
       style={{ border: "1px solid var(--border)", color: "var(--dim)" }}
     >
-      既定色
+      デフォルト
     </span>
   );
 }
 
-export const ELEMENT_DEFS: { key: keyof Elements; presets: string[] }[] = [
-  { key: "性別の印象", presets: ["男性的な印象", "女性的な印象", "中性的", "なし・不明"] },
+// Preset chips are general-purpose starting points only (2026-12-21:
+// character-specific presets were removed). Any value already stored
+// on a profile — preset or not — keeps showing in the free-input
+// field below the chips and re-saves unchanged.
+//
+// `label` is the on-screen name when it differs from the stored JSON
+// key: 「性別の印象」 keeps its key for compatibility with other
+// environments and profile exchange, but is displayed as 「性別」.
+export const ELEMENT_DEFS: {
+  key: keyof Elements;
+  label?: string;
+  presets: string[];
+}[] = [
+  { key: "性別の印象", label: "性別", presets: ["男性", "女性", "中性的"] },
   { key: "年齢層", presets: ["子ども", "若者", "成人", "中年", "高齢", "不明"] },
-  { key: "髪型・髪色", presets: ["ショート", "ロング", "ポニーテール", "ツインテール", "黒", "茶", "金", "銀", "赤", "青", "なし（大きな口ひげ）"] },
-  { key: "目の色", presets: ["黒", "茶", "青", "緑", "赤", "見えない"] },
-  { key: "眼鏡・目の見え方", presets: ["なし", "眼鏡", "サングラス（反射で目が見えない）", "片眼鏡", "目が大きい", "目が細い"] },
-  { key: "体型", presets: ["標準", "スリム", "がっしり", "小柄", "大柄", "卵型の丸い体に細く長い脚"] },
-  { key: "服装", presets: ["カジュアル", "スーツ", "制服", "和装", "白衣（研究者風）", "赤い上着"] },
-  { key: "頭部装飾", presets: ["なし", "帽子", "ヘッドギア帯", "リボン", "カチューシャ"] },
-  { key: "持ち物・小物", presets: ["なし", "ステッキ", "本", "タブレット", "工具", "マイク"] },
-  { key: "メインカラー", presets: ["赤", "青", "緑", "黄", "紫", "黒", "白", "ピンク"] },
-  { key: "雰囲気・表情", presets: ["明るい笑顔", "穏やか", "クール", "威厳がある", "小さな閉じた笑み", "無表情"] },
-  { key: "画風", presets: ["アニメ調", "リアル調", "3D CG調", "ドット絵", "水彩風", "厚塗り"] },
+  { key: "髪型・髪色", presets: ["ショート", "ボブ", "ロング", "ポニーテール", "ツインテール", "お団子", "三つ編み", "黒", "茶", "金", "銀", "赤", "青", "ピンク", "なし"] },
+  { key: "目の色", presets: ["黒", "茶", "青", "緑", "赤", "紫", "金", "見えない"] },
+  { key: "眼鏡・目の見え方", presets: ["なし", "眼鏡", "サングラス", "片眼鏡", "目が大きい", "目が細い", "垂れ目", "つり目"] },
+  { key: "体型", presets: ["標準", "スリム", "がっしり", "筋肉質", "ふくよか", "小柄", "大柄", "長身"] },
+  { key: "服装", presets: ["カジュアル", "スーツ", "制服", "和装", "ドレス", "ワンピース", "パーカー", "メイド服"] },
+  { key: "頭部装飾", presets: ["なし", "帽子", "ベレー帽", "リボン", "カチューシャ", "ヘアピン", "動物耳", "花飾り"] },
+  { key: "持ち物・小物", presets: ["なし", "本", "傘", "バッグ", "タブレット", "マイク", "ステッキ"] },
+  { key: "メインカラー", presets: ["赤", "青", "水色", "緑", "黄", "オレンジ", "紫", "黒", "白", "ピンク"] },
+  { key: "雰囲気・表情", presets: ["明るい笑顔", "穏やか", "クール", "威厳がある", "元気", "恥ずかしがり", "儚げ", "無表情"] },
+  { key: "画風", presets: ["アニメ調", "リアル調", "3D CG調", "ドット絵", "水彩風", "厚塗り", "ちびキャラ調"] },
+  // 自由記述: no presets — a multi-line free-text field, always shown
+  // last in ElementsEditor (see there).
+  { key: "自由記述", presets: [] },
   { key: "背景", presets: ["白（固定）"] },
 ];
 
 const IMAGE_NOTICE =
-  "画像について: 既存作品のキャラクターそのものの複製や公式画像、実在の人物の再現は受け付けられない場合があります。見た目の要素（髪型・服装・雰囲気など）で指定したオリジナルなら作れます。画像が受け付けられなくても、プロファイル自体は画像「未設定」で保存できます。";
+  "既存作品の複製・公式画像・実在の人物の再現は、作れない場合があります。";
 
-// CR-07: 「私の扱い」 preset chips. A chip simply fills the free-text
+// CR-07: 「私との関係」 preset chips. A chip simply fills the free-text
 // field; complex relationships are written out as a sentence there.
 export const USER_RELATIONSHIP_PRESETS = [
-  "主人に当たる存在",
+  "主人",
+  "雇い主",
   "友達",
   "先輩",
   "後輩",
-  "家族",
-  "雇い主",
-  "関わりが深い者の友人（体を借りている設定）",
 ] as const;
 
 type FormState = {
@@ -332,14 +319,13 @@ type FormState = {
   // reference links; the chat side fetches each video's transcript and
   // uses the dialogue as tone reference material.
   bgVideoUrls: string[];
-  // CR-07: 「私の扱い」 (background.user_relationship) — optional.
+  // CR-07: 「私との関係」 (background.user_relationship) — optional.
   userRelationship: string;
   // CR-19: 「演じる姿・状況」 (background.portrayal_focus) — optional.
   // Empty = unused: no bias anywhere, exactly as before.
   portrayalFocus: string;
   callUserAs: string;
   speechStyle: string;
-  speechInferred: boolean;
   // CR-06 structured speech fields + per-field source (auto/manual).
   speechFirstPerson: string;
   speechSecondPerson: string;
@@ -350,18 +336,15 @@ type FormState = {
   // CR-08: フレーバー設定（量レベル＋項目リスト）。
   flavorLevel: number;
   flavorTraits: FlavorTrait[];
-  // CR-10: テーマカラー（値＋出自 auto/manual/default）。
+  // CR-10: カードの色（値＋出自 auto/manual/default）。
   themeColor: string;
   themeColorSource: ThemeColorSource;
-  voiceKind: string;
-  voiceSpeed: string;
   avatarMemory: string;
   // F-3: the avatar_memory revision as loaded with the profile. It is
   // sent back unchanged with the save; if a generation write-back
   // advanced the stored revision in the meantime, the server keeps
   // the newer stored memory instead of this form's stale text.
   avatarMemoryRevision: number;
-  useSharedInfo: boolean;
   imageBaseType: "image" | "elements" | "none";
   imageRef: string;
   elements: Elements;
@@ -381,8 +364,26 @@ function emptyElements(): Elements {
     "メインカラー": "",
     "雰囲気・表情": "",
     "画風": "",
+    "自由記述": "",
     "背景": "白（固定）",
   };
+}
+
+// The stored key is 「性別の印象」 (displayed as 「性別」). The server
+// folds the short-lived 「性別」 alias key into it on every parse, but
+// client-side draft JSON persisted while the key itself was 「性別」
+// can still carry the alias — fold it into 「性別の印象」 here so a
+// restored draft shows and re-saves the value under the stored key.
+function normalizeElements(raw: unknown): Elements {
+  const src = (raw ?? {}) as Record<string, unknown>;
+  const out = { ...emptyElements() };
+  for (const { key } of ELEMENT_DEFS) {
+    const v = src[key];
+    if (typeof v === "string") out[key] = v;
+  }
+  if (!out["性別の印象"] && typeof src["性別"] === "string")
+    out["性別の印象"] = src["性別"];
+  return out;
 }
 
 function emptyForm(): FormState {
@@ -399,7 +400,6 @@ function emptyForm(): FormState {
     portrayalFocus: "",
     callUserAs: "",
     speechStyle: "",
-    speechInferred: false,
     speechFirstPerson: "",
     speechSecondPerson: "",
     speechCatchphrase: "",
@@ -412,16 +412,13 @@ function emptyForm(): FormState {
       memo: null,
       style: null,
     },
-    tuning: { politeness: 3, brightness: 3, length: 3, emoji: 3, free_note: "" },
+    tuning: { free_note: "" },
     flavorLevel: 3,
     flavorTraits: [],
     themeColor: DEFAULT_THEME_COLOR,
     themeColorSource: "default",
-    voiceKind: "",
-    voiceSpeed: "",
     avatarMemory: "",
     avatarMemoryRevision: 0,
-    useSharedInfo: true,
     imageBaseType: "none",
     imageRef: "",
     elements: emptyElements(),
@@ -442,13 +439,12 @@ function formFromProfile(p: Profile): FormState {
     portrayalFocus: p.background.portrayal_focus ?? "",
     callUserAs: p.call_user_as ?? "",
     speechStyle: p.speech.style ?? "",
-    speechInferred: p.speech.inferred,
     speechFirstPerson: p.speech.structured.first_person ?? "",
     speechSecondPerson: p.speech.structured.second_person ?? "",
     speechCatchphrase: p.speech.structured.catchphrase ?? "",
     speechMemo: p.speech.structured.memo ?? "",
     speechSources: { ...p.speech.sources },
-    tuning: { ...p.speech.tuning },
+    tuning: { free_note: p.speech.tuning.free_note ?? "" },
     flavorLevel: p.flavor?.level ?? 3,
     flavorTraits: (p.flavor?.traits ?? []).map((t) => ({
       ...t,
@@ -462,15 +458,12 @@ function formFromProfile(p: Profile): FormState {
       ? (p.theme_color as string).toLowerCase()
       : DEFAULT_THEME_COLOR,
     themeColorSource: p.theme_color_source ?? "default",
-    voiceKind: p.voice.kind ?? "",
-    voiceSpeed: p.voice.speed ?? "",
     avatarMemory: p.avatar_memory,
     // F-3: hold the revision exactly as loaded (see FormState).
     avatarMemoryRevision: p.avatar_memory_revision ?? 0,
-    useSharedInfo: p.switch_settings.use_shared_info,
     imageBaseType: p.image_base.type,
     imageRef: p.image_base.image_ref ?? "",
-    elements: { ...emptyElements(), ...p.image_base.elements },
+    elements: normalizeElements(p.image_base.elements),
   };
 }
 
@@ -531,7 +524,6 @@ function formToData(f: FormState, existing?: Profile) {
     call_user_as: f.callUserAs.trim() ? f.callUserAs.trim() : null,
     speech: {
       style: f.speechStyle.trim() ? f.speechStyle.trim() : null,
-      inferred: f.speechInferred,
       tuning: f.tuning,
       structured: {
         first_person: f.speechFirstPerson.trim() ? f.speechFirstPerson.trim() : null,
@@ -578,7 +570,7 @@ function formToData(f: FormState, existing?: Profile) {
           scenes: t.scenes.map((s) => s.trim()).filter(Boolean),
           enabled: t.enabled,
           source: t.source,
-          // CR-12: 「例文を自動作成」フラグ（手動追加の既定はオフ）。
+          // CR-12: 「例文を自動生成」フラグ（手動追加の既定はオフ）。
           auto_examples: t.auto_examples ?? false,
           // CR-14: per-trait frequency — null = follow global.
           frequency:
@@ -595,18 +587,18 @@ function formToData(f: FormState, existing?: Profile) {
     theme_color_source: isValidThemeColor(f.themeColor.trim())
       ? f.themeColorSource
       : ("default" as const),
-    voice: {
-      reserved: true as const,
-      kind: f.voiceKind.trim() ? f.voiceKind.trim() : null,
-      speed: f.voiceSpeed.trim() ? f.voiceSpeed.trim() : null,
-    },
     avatar_memory: f.avatarMemory,
     switch_settings: {
       pass_conversation_summary: false as const,
-      use_shared_info: f.useSharedInfo,
     },
     origin: existing?.origin ?? { type: "app" as const, chat_link: null },
     candidate_id: existing?.candidate_id ?? null,
+    // In-app generation preview is server-managed; the merge keeps the
+    // stored value whatever the form sends. Same for the
+    // representative image's generation-elements snapshot.
+    image_preview: null,
+    representative_image_elements:
+      existing?.representative_image_elements ?? null,
     // CR-24: the 「キャラチャットに反映する」 preference and the last
     // reflection time are managed outside the form (the checkbox state
     // travels as the save call's sync_to_chara_chat argument, and the
@@ -614,6 +606,16 @@ function formToData(f: FormState, existing?: Profile) {
     // through from the stored profile untouched.
     chara_chat_sync: existing?.chara_chat_sync ?? null,
     chara_chat_synced_at: existing?.chara_chat_synced_at ?? null,
+    // Server-managed 未生成 flags, carried through for the edit-form
+    // duplicate path (createProfile preserve_auto_generation_stale);
+    // the update merge keeps the stored value whatever the form sends.
+    auto_generation_stale: existing?.auto_generation_stale ?? {
+      background: false,
+      links: false,
+      video: false,
+      portrayal: false,
+      memory_repair: false,
+    },
   };
 }
 
@@ -627,10 +629,340 @@ function fmtDate(iso: string | null): string {
 // automatically: the images entry flagged is_primary, else image_base.image_ref
 // (when it is a renderable URL, or matches a stored image). There is no
 // separate card-image setting anywhere in the UI.
+// Human-readable label for an image entry's stored source. Generated
+// images are recorded as source "generated" by the image_generation
+// write-back; older generated entries registered before that recording
+// existed are corrected to "generated" server-side on read (matched
+// against completed image_generation results), so manual uploads are
+// the ones that still read "アップロード".
+function imageSourceLabel(source: string): string {
+  if (source === "generated") return "生成した画像";
+  if (source === "upload") return "アップロードした画像";
+  if (source === "url") return "URLの画像";
+  return source;
+}
+
+// Image generation is triggered ONLY by the 「画像を生成」 button next
+// to the element specification. Saving or filing a switch request
+// never generates an image: element edits alone deliberately leave
+// the representative image unchanged, and these warnings say so
+// wherever that could surprise (element editor, save buttons, switch
+// button). Element edits also do not count as unsaved changes (they
+// affect neither tone nor a switch).
+const ELEMENTS_CHANGED_NOTE =
+  "⚠ 見た目の指定が変わっています。保存だけでは画像は変わりません。画像も変える場合は「画像を生成」を押し、プレビューを採用してください。";
+const ELEMENTS_CHANGED_NOTE_AUTO_ADOPT =
+  "⚠ 見た目の指定が変わっています。保存だけでは画像は作られません。「画像を生成」を押すと、完了時に代表画像になります。";
+// Saved elements already differ from the elements the representative
+// image was generated from (changed and saved without regenerating).
+const ELEMENTS_IMAGE_MISMATCH_NOTE =
+  "⚠ 見た目の指定と代表画像が合っていません。保存だけでは画像は変わりません。画像も変える場合は「画像を生成」を押し、プレビューを採用してください。";
+// Elements are specified but there is no representative image at all.
+const ELEMENTS_NO_IMAGE_NOTE =
+  "⚠ 画像はまだ作られていません。保存だけでは作られません。「画像を生成」を押すと、完了時に代表画像になります。";
+
+function ElementsChangedNote({ text = ELEMENTS_CHANGED_NOTE }: { text?: string }) {
+  return (
+    <p
+      className="rounded-lg p-3 text-sm font-semibold"
+      style={{
+        background: "var(--surface-alt)",
+        border: "1.5px solid var(--gold)",
+      }}
+      role="status"
+    >
+      {text}
+    </p>
+  );
+}
+
+// Whether two element specifications are the same (all keys,
+// 背景 included — it is part of the generation snapshot).
+function elementsEqual(
+  a: Elements | null | undefined,
+  b: Elements | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return ELEMENT_DEFS.every(
+    ({ key }) => (a[key] ?? "") === (b[key] ?? ""),
+  );
+}
+
+function elementsFilledOf(elements: Elements): boolean {
+  return ELEMENT_DEFS.some(
+    ({ key }) => key !== "背景" && (elements[key] ?? "").trim().length > 0,
+  );
+}
+
+function filledElementCountOf(elements: Elements): number {
+  return ELEMENT_DEFS.filter(
+    ({ key }) => key !== "背景" && (elements[key] ?? "").trim().length > 0,
+  ).length;
+}
+
+// Whether two id lists hold the same set (category selection dirty
+// checks compare selections order-insensitively).
+function sameIdSet(a: string[], b: string[]): boolean {
+  return [...a].sort().join(",") === [...b].sort().join(",");
+}
+
+// Edit-screen unsaved-state comparisons, shared by the render-time
+// indicator, the draft persistence, and the refetch merge. Element
+// edits alone are not "dirty" (formDirtyOf ignores elements;
+// elementsChangedOf tracks them separately for the warning).
+function parseBaselineForm(
+  baselineFormJson: string | null,
+): FormState | null {
+  if (baselineFormJson === null) return null;
+  try {
+    return JSON.parse(baselineFormJson) as FormState;
+  } catch {
+    return null;
+  }
+}
+
+function formDirtyOf(
+  form: FormState,
+  baseline: FormState | null,
+  baselineFormJson: string,
+): boolean {
+  if (!baseline) return JSON.stringify(form) !== baselineFormJson;
+  return (
+    JSON.stringify({ ...form, elements: baseline.elements }) !==
+    baselineFormJson
+  );
+}
+
+function elementsChangedOf(
+  form: FormState,
+  baseline: FormState | null,
+): boolean {
+  if (!baseline) return false;
+  return ELEMENT_DEFS.some(
+    ({ key }) =>
+      (form.elements[key] ?? "") !== (baseline.elements[key] ?? ""),
+  );
+}
+
+function syncDirtyOf(
+  syncOverride: boolean | null,
+  profile: Profile,
+  charaAvailable: boolean | undefined,
+): boolean {
+  return (
+    syncOverride !== null &&
+    syncOverride !== (profile.chara_chat_sync ?? charaAvailable ?? false)
+  );
+}
+
+// The 「画像を生成」 panel that lives next to the element
+// specification on both the create screen (draft generation before
+// the profile exists; saving registers the preview) and the edit
+// screen (preview -> adopt when a representative image exists,
+// auto-adopt on completion when it does not). One component so the
+// button, generating state, preview, failure/retry, and the
+// stale-elements warning read the same in both places.
+function ImageGenerationPanel({
+  status,
+  previewUrl,
+  error,
+  elementsFilled,
+  description,
+  readyNote,
+  staleWarning,
+  generatingNote,
+  generatePending,
+  onGenerate,
+  onAdopt,
+  adoptPending = false,
+  onDiscard,
+  discardPending = false,
+  previewAlt,
+}: {
+  status: "generating" | "ready" | "failed" | null;
+  previewUrl: string | null;
+  error: string | null;
+  elementsFilled: boolean;
+  description: string;
+  readyNote: string;
+  staleWarning?: string | null;
+  generatingNote: string;
+  generatePending: boolean;
+  onGenerate: () => void;
+  // Edit screen with a representative image only; the create screen
+  // registers the preview on save instead of an adoption tap.
+  onAdopt?: () => void;
+  adoptPending?: boolean;
+  onDiscard: () => void;
+  discardPending?: boolean;
+  previewAlt: string;
+}) {
+  const generating = status === "generating";
+  return (
+    <div
+      className="rounded-xl p-3"
+      style={{ background: "var(--surface)", border: "1.5px solid var(--border)" }}
+      aria-label="見た目の指定から画像を生成"
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          aria-label="画像を生成"
+          className="rounded-lg px-4 py-2 text-sm font-bold text-white shadow-sm transition hover:opacity-90 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
+          style={{ background: "var(--accent)", border: "1.5px solid var(--accent)" }}
+          disabled={!elementsFilled || generatePending || generating}
+          title={
+            elementsFilled
+              ? undefined
+              : "見た目の指定が未入力のため、画像を生成できません"
+          }
+          onClick={onGenerate}
+        >
+          {generating ? "生成中…" : generatePending ? "開始中…" : "画像を生成"}
+        </button>
+        <p className="min-w-0 flex-1 text-xs" style={{ color: "var(--dim)" }}>
+          {elementsFilled
+            ? description
+            : "見た目の指定を入力すると生成できます。"}
+        </p>
+      </div>
+      {generating && (
+        <div className="mt-3">
+          <p className="rounded-lg p-3 text-sm font-semibold" style={{ background: "var(--surface-alt)" }} role="status">
+            {generatingNote}
+          </p>
+          <button
+            type="button"
+            aria-label="生成を中止する"
+            className="mt-2 rounded-lg px-3 py-2 text-sm font-semibold disabled:opacity-50"
+            style={{ border: "1px solid var(--border)", background: "var(--surface)" }}
+            disabled={discardPending}
+            onClick={onDiscard}
+          >
+            生成を中止する
+          </button>
+        </div>
+      )}
+      {status === "ready" && (
+        <div className="mt-3" role="status" aria-label="生成プレビュー">
+          <p className="text-sm font-bold">{readyNote}</p>
+          {previewUrl ? (
+            <img
+              src={previewUrl}
+              alt={previewAlt}
+              className="mt-2 h-56 w-56 max-w-full rounded-xl object-contain"
+              style={{ background: "var(--surface-alt)", border: "2px solid var(--gold)" }}
+            />
+          ) : (
+            <p className="mt-2 text-sm" style={{ color: "var(--accent)" }}>
+              プレビュー画像を表示できませんでした。破棄して、もう一度生成してください。
+            </p>
+          )}
+          {staleWarning && (
+            <p className="mt-2">
+              <ElementsChangedNote text={staleWarning} />
+            </p>
+          )}
+          <div className="mt-2 flex flex-wrap gap-2">
+            {onAdopt && (
+              <button
+                type="button"
+                aria-label="この画像を代表画像にする"
+                className="rounded-lg px-4 py-2 text-sm font-bold text-white disabled:opacity-50"
+                style={{ background: "var(--teal)" }}
+                disabled={adoptPending || discardPending}
+                onClick={onAdopt}
+              >
+                {adoptPending ? "採用中…" : "この画像を代表画像にする"}
+              </button>
+            )}
+            <button
+              type="button"
+              aria-label="プレビューを破棄する"
+              className="rounded-lg px-3 py-2 text-sm font-semibold disabled:opacity-50"
+              style={{ border: "1.5px solid var(--accent)", color: "var(--accent)", background: "var(--surface)" }}
+              disabled={adoptPending || discardPending}
+              onClick={onDiscard}
+            >
+              破棄
+            </button>
+          </div>
+          <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
+            気に入らなければ、見た目の指定を直して「画像を生成」で作り直せます。
+          </p>
+        </div>
+      )}
+      {status === "failed" && (
+        <div className="mt-3 rounded-lg p-3" style={{ background: "var(--surface-alt)", border: "1.5px solid var(--accent)" }} role="status" aria-label="画像生成の失敗">
+          <p className="text-sm font-bold" style={{ color: "var(--accent)" }}>
+            画像の生成に失敗しました
+          </p>
+          {error && (
+            <p className="mt-1 text-sm break-words">理由: {error}</p>
+          )}
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button
+              type="button"
+              aria-label="画像をもう一度生成する"
+              className="rounded-lg px-3 py-2 text-sm font-bold text-white disabled:opacity-50"
+              style={{ background: "var(--accent)" }}
+              disabled={!elementsFilled || generatePending}
+              onClick={onGenerate}
+            >
+              {generatePending ? "開始中…" : "もう一度生成"}
+            </button>
+            <button
+              type="button"
+              aria-label="失敗表示を消す"
+              className="rounded-lg px-3 py-2 text-sm font-semibold disabled:opacity-50"
+              style={{ border: "1px solid var(--border)", background: "var(--surface)" }}
+              disabled={discardPending}
+              onClick={onDiscard}
+            >
+              閉じる
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// The effective primary entry: the one flagged is_primary, else the
+// one image_base.image_ref points at. (primaryImageSrc keeps its own
+// order — an is_primary entry wins there without the ref match, and
+// a bare ref URL is renderable on its own.)
+function primaryEntryOf(
+  p: Profile,
+): Profile["images"][number] | undefined {
+  const ref = p.image_base.image_ref;
+  return (
+    p.images.find((i) => i.is_primary) ??
+    (ref
+      ? p.images.find((i) => i.blob_key === ref || i.file === ref)
+      : undefined)
+  );
+}
+
+// Whether the profile has a representative image, mirroring the
+// server's auto-adoption test (hasRepresentativeImage in actions.ts):
+// a displayable effective primary entry, or a renderable image_ref
+// URL. No representative image = a generation auto-adopts on
+// completion; with one, it stays a preview for manual adoption.
+function hasRepresentativeImage(p: Profile): boolean {
+  const ref = p.image_base.image_ref;
+  const primary = primaryEntryOf(p);
+  if (primary && (primary.blob_key || /^https?:\/\//.test(primary.file)))
+    return true;
+  return !!ref && /^https?:\/\//.test(ref);
+}
+
 function primaryImageSrc(p: Profile): string | null {
   const renderable = (img: Profile["images"][number]): string | null => {
     if (img.url) return img.url;
-    if (img.source === "url") return img.file;
+    // A generated image registered from a URL keeps the URL in `file`
+    // with source "generated", so any http(s) file is renderable.
+    if (/^https?:\/\//.test(img.file)) return img.file;
     return null;
   };
   const primary = p.images.find((i) => i.is_primary);
@@ -653,13 +985,16 @@ function primaryImageSrc(p: Profile): string | null {
 // (primaryImageSrc) whenever no thumbnail exists, so a display never
 // breaks; the detail screen's image grid keeps the originals.
 function primaryThumbSrc(p: Profile): string | null {
-  const primary = p.images.find((i) => i.is_primary);
-  const ref = p.image_base.image_ref;
-  const entry =
-    primary ??
-    (ref ? p.images.find((i) => i.blob_key === ref || i.file === ref) : undefined);
+  const entry = primaryEntryOf(p);
   if (entry?.thumb_url) return entry.thumb_url;
-  return primaryImageSrc(p);
+  const src = primaryImageSrc(p);
+  if (src) return src;
+  // Default-avatar fallback: the is_default profile (Muse（既定）) with
+  // no image of its own shows Muse's default avatar image (Jolly) in
+  // list / grid / focus / detail. Display only — data is untouched, and
+  // any real image takes priority above.
+  if (p.is_default && p.images.length === 0) return jollyImage;
+  return null;
 }
 
 // CR-23: a YouTube playlist URL (youtube.com/playlist?list=…) can be a
@@ -685,9 +1020,9 @@ function isYouTubePlaylistUrl(raw: string): boolean {
 function statusLabel(s: string): string {
   switch (s) {
     case "pending":
-      return "未処理";
+      return "実行待ち";
     case "processing":
-      return "処理中";
+      return "実行中";
     case "completed":
       return "完了";
     case "failed":
@@ -734,6 +1069,73 @@ function StatusChip({ status }: { status: string }) {
   );
 }
 
+
+// Failure reasons stored by the chat side can be technical (error codes,
+// stack fragments). The screen shows a plain-language sentence first and
+// keeps the raw reason folded under 「詳細」 for anyone who needs it.
+function FailureReason({
+  reason,
+  message,
+}: {
+  reason?: string | null;
+  message: string;
+}) {
+  return (
+    <span className="block">
+      <span>{message}</span>
+      {reason && (
+        <details className="mt-1">
+          <summary
+            className="cursor-pointer text-xs font-semibold"
+            style={{ color: "var(--dim)" }}
+          >
+            詳細
+          </summary>
+          <span
+            className="mt-0.5 block text-xs break-all whitespace-pre-wrap"
+            style={{ color: "var(--dim)" }}
+          >
+            {reason}
+          </span>
+        </details>
+      )}
+    </span>
+  );
+}
+
+// A request-history panel that starts folded, with the item count on its
+// heading so pending/failed work is visible without opening it.
+function CollapsiblePanel({
+  title,
+  count,
+  ariaLabel,
+  defaultOpen = false,
+  children,
+}: {
+  title: string;
+  count: number;
+  ariaLabel: string;
+  // Open on first render (e.g. a 切替待ち panel whose phrase the user
+  // still has to paste into chat must not start folded away).
+  defaultOpen?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <details aria-label={ariaLabel} className="mt-4" open={defaultOpen}>
+      <summary className="flex cursor-pointer flex-wrap items-center gap-2">
+        <span className="font-display text-base font-bold">{title}</span>
+        <span
+          className="rounded-full px-2 py-0.5 text-xs font-bold text-white"
+          style={{ background: "var(--gold)" }}
+        >
+          {count}件
+        </span>
+      </summary>
+      {children}
+    </details>
+  );
+}
+
 // CR-15: requests that may be discarded from the request lists — the
 // unprocessed ones (pending / processing) and the failed ones. Completed
 // requests stay as history and get no delete button.
@@ -746,22 +1148,22 @@ function genKindLabel(kind: GenRequest["kind"]): string {
     case "image_generation":
       return "画像生成";
     case "link_summary":
-      return "リンク要約";
+      return "参考資料の要約";
     case "profile_apply":
-      return "プロファイル反映（今すぐ反映）";
+      return "今のアバターへの反映";
     case "flavor_examples":
-      return "例文の自動作成";
+      return "フレーバー例文";
     case "video_transcript":
-      return "参考動画の文字起こし";
+      return "参考動画の取り込み";
     case "chara_chat_sync":
-      return "キャラチャットへ反映";
+      return "キャラチャットへの反映";
     default:
-      return "試し会話";
+      return "挨拶文・口調・フレーバー";
   }
 }
 
 // CR-15: two-step delete for a queued request. The first tap only arms
-// the confirmation (「消去」→「本当に消しますか？」＋「消去する」／「やめる」),
+// the confirmation (「削除」→「本当に削除しますか？」＋「削除する」／「やめる」),
 // so a request is never discarded by a single accidental tap. On success
 // every request/profile query is invalidated, so the lists and the
 // profiles' 反映待ち badges/counts update together.
@@ -794,7 +1196,7 @@ function RequestDeleteButton({
     },
     onError: (e) => {
       setConfirming(false);
-      setError(e instanceof Error ? e.message : "消去に失敗しました。");
+      setError(e instanceof Error ? e.message : "削除に失敗しました。");
     },
   });
   if (!confirming) {
@@ -802,7 +1204,7 @@ function RequestDeleteButton({
       <span className="inline-flex flex-wrap items-center gap-2">
         <button
           type="button"
-          aria-label={`${ariaSubject}を消去`}
+          aria-label={`${ariaSubject}を削除`}
           className="rounded-lg px-2.5 py-1 text-xs font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98]"
           style={{
             border: "1.5px solid var(--accent)",
@@ -815,7 +1217,7 @@ function RequestDeleteButton({
             setConfirming(true);
           }}
         >
-          消去
+          削除
         </button>
         {error && (
           <span className="text-xs" style={{ color: "var(--accent)" }}>
@@ -828,21 +1230,21 @@ function RequestDeleteButton({
   return (
     <span className="inline-flex flex-wrap items-center gap-2">
       <span className="text-xs font-bold" style={{ color: "var(--accent)" }}>
-        本当に消しますか？
+        本当に削除しますか？
       </span>
       <button
         type="button"
-        aria-label={`${ariaSubject}の消去を確定する`}
+        aria-label={`${ariaSubject}の削除を確定する`}
         className="rounded-lg px-2.5 py-1 text-xs font-bold text-white shadow-sm transition hover:opacity-90 active:scale-[0.98]"
         style={{ background: "var(--accent)" }}
         disabled={delMut.isPending}
         onClick={() => delMut.mutate()}
       >
-        {delMut.isPending ? "消去中…" : "消去する"}
+        {delMut.isPending ? "削除中…" : "削除する"}
       </button>
       <button
         type="button"
-        aria-label="消去をやめる"
+        aria-label="削除をやめる"
         className="rounded-lg px-2.5 py-1 text-xs font-semibold"
         style={{ border: "1px solid var(--border)", background: "var(--surface)" }}
         disabled={delMut.isPending}
@@ -854,50 +1256,99 @@ function RequestDeleteButton({
   );
 }
 
-function preparationPendingLabels(p: Profile): string[] {
+// 自動生成ボタン化 (2026-12-21): saving no longer starts
+// auto-generation, so a preparation item deriving as "pending" with
+// no open request behind it is 未生成 (the 「自動生成」 button has not
+// been pressed), not 準備中. Items whose inputs changed since the
+// last queued generation (auto_generation_stale) are likewise
+// 未生成の変更 even when older content is on file.
+function autoGenerationRunningLabels(p: Profile): string[] {
+  const open = p.open_auto_generation_kinds ?? [];
   const labels: string[] = [];
   if (p.preparation.image === "pending") labels.push("画像");
-  if (p.preparation.link_summary === "pending") labels.push("参考リンク要約");
-  if (p.preparation.greeting === "pending") labels.push("挨拶文");
-  if (p.preparation.video === "pending") labels.push("参考動画");
+  if (open.includes("link_summary")) labels.push("参考資料の要約");
+  if (open.includes("trial_conversation")) labels.push("挨拶文・口調・フレーバー");
+  if (open.includes("flavor_examples")) labels.push("フレーバー例文");
+  if (open.includes("video_transcript")) labels.push("参考動画の取り込み");
+  return labels;
+}
+
+function autoGenerationNotGeneratedLabels(p: Profile): string[] {
+  const open = p.open_auto_generation_kinds ?? [];
+  const stale = p.auto_generation_stale;
+  const labels: string[] = [];
+  if (
+    !open.includes("link_summary") &&
+    ((p.preparation.link_summary === "pending" &&
+      p.background.links.length > 0) ||
+      stale?.links ||
+      (stale?.portrayal && p.background.links.length > 0))
+  )
+    labels.push("参考資料の要約");
+  if (
+    !open.includes("trial_conversation") &&
+    (p.preparation.greeting === "pending" || stale?.background)
+  )
+    labels.push("挨拶文・口調・フレーバー");
+  if (
+    !open.includes("flavor_examples") &&
+    (p.flavor?.traits ?? []).some((t) => traitNeedsAutoExamples(t))
+  )
+    labels.push("フレーバー例文");
+  if (
+    !open.includes("video_transcript") &&
+    ((p.preparation.video === "pending" &&
+      (p.background.video_urls ?? []).length > 0) ||
+      stale?.video ||
+      (stale?.portrayal && (p.background.video_urls ?? []).length > 0))
+  )
+    labels.push("参考動画の取り込み");
   return labels;
 }
 
 function preparationFailedLabels(p: Profile): string[] {
   const labels: string[] = [];
   if (p.preparation.image === "failed") labels.push("画像");
-  if (p.preparation.link_summary === "failed") labels.push("参考リンク要約");
+  if (p.preparation.link_summary === "failed") labels.push("参考資料の要約");
   if (p.preparation.greeting === "failed") labels.push("挨拶文");
-  if (p.preparation.video === "failed") labels.push("参考動画");
+  if (p.preparation.video === "failed") labels.push("参考動画の取り込み");
   return labels;
 }
 
 function PreparationBadge({ profile, showDetail = false }: { profile: Profile; showDetail?: boolean }) {
   const isReady = profile.preparation.status === "ready";
   const needsAttention = profile.preparation.status === "needs_attention";
-  const pending = preparationPendingLabels(profile);
+  const running = autoGenerationRunningLabels(profile);
+  const notGenerated = autoGenerationNotGeneratedLabels(profile);
   const failed = preparationFailedLabels(profile);
+  // Nothing actually running and something waiting for the button:
+  // the honest state is 未生成, not 準備中.
+  const isNotGenerated =
+    !isReady && !needsAttention && running.length === 0 && notGenerated.length > 0;
   return (
-    <span className="inline-flex flex-wrap items-center gap-1">
+    <span className="inline-flex max-w-full min-w-0 flex-wrap items-center gap-1">
       <span
         className="inline-block rounded-full px-2 py-0.5 text-xs font-bold text-white"
         style={{ background: isReady ? "var(--teal)" : needsAttention ? "var(--accent)" : "var(--gold)" }}
       >
-        {isReady ? "✓ 利用可能" : needsAttention ? "要対応（失敗）" : "準備中"}
+        {isReady ? "✓ 準備完了" : needsAttention ? "失敗あり" : isNotGenerated ? "未作成" : "作成中"}
       </span>
       {needsAttention && failed.length > 0 && (
         <span className="text-xs" style={{ color: "var(--accent)" }}>
-          失敗: {failed.join("・")}（詳細で理由と再試行を確認できます）
+          失敗: {failed.join("・")}{showDetail ? "" : "（詳細で確認できます）"}
         </span>
       )}
-      {!isReady && !needsAttention && showDetail && pending.length > 0 && (
+      {!needsAttention && running.length > 0 && (
         <span className="text-xs" style={{ color: "var(--dim)" }}>
-          残り: {pending.join("・")}
+          生成中: {running.join("・")}
         </span>
       )}
-      {!isReady && !needsAttention && !showDetail && pending.length > 0 && (
-        <span className="text-xs" style={{ color: "var(--dim)" }}>
-          （{pending.join("・")}）
+      {!needsAttention && notGenerated.length > 0 && (
+        <span
+          className="inline-block rounded-full px-2 py-0.5 text-xs font-bold"
+          style={{ border: "1.5px solid var(--gold)", color: "var(--text)" }}
+        >
+          作り直しが必要: {notGenerated.join("・")}
         </span>
       )}
     </span>
@@ -905,18 +1356,38 @@ function PreparationBadge({ profile, showDetail = false }: { profile: Profile; s
 }
 
 // CR-03: open switch / profile_apply requests targeting this profile.
+// A pending switch gets its own 「切替待ち」 badge instead of being
+// folded into the generic 反映待ち label: an old switch request that
+// only read 反映待ち（切替） was easy to miss entirely (2026-12-20,
+// デデデ大王(アニメ) pending since 2026-12-02). When both kinds are
+// open, both badges show side by side.
 function PendingApplyBadge({ profile }: { profile: Profile }) {
-  const parts: string[] = [];
-  if (profile.pending_apply_count > 0) parts.push("プロファイル反映");
-  if (profile.pending_switch_count > 0) parts.push("切替");
-  if (parts.length === 0) return null;
+  if (profile.pending_apply_count === 0 && profile.pending_switch_count === 0)
+    return null;
   return (
-    <span
-      className="inline-block rounded-full px-2 py-0.5 text-xs font-bold text-white"
-      style={{ background: "var(--gold)" }}
-      aria-label={`反映待ち: ${parts.join("・")}`}
-    >
-      ⏳ 反映待ち（{parts.join("・")}）
+    <span className="inline-flex flex-wrap items-center gap-1.5">
+      {profile.pending_switch_count > 0 && (
+        <span
+          className="inline-block rounded-full px-2 py-0.5 text-xs font-bold whitespace-nowrap text-white"
+          style={{ background: "var(--gold)" }}
+          aria-label={`切替待ち: ${profile.pending_switch_count}件`}
+        >
+          ⏳ 切替待ち
+          {profile.pending_switch_count > 1 &&
+            `（${profile.pending_switch_count}件）`}
+        </span>
+      )}
+      {profile.pending_apply_count > 0 && (
+        <span
+          className="inline-block rounded-full px-2 py-0.5 text-xs font-bold whitespace-nowrap text-white"
+          style={{ background: "var(--gold)" }}
+          aria-label={`反映待ち: ${profile.pending_apply_count}件`}
+        >
+          ⏳ 反映待ち
+          {profile.pending_apply_count > 1 &&
+            `（${profile.pending_apply_count}件）`}
+        </span>
+      )}
     </span>
   );
 }
@@ -933,9 +1404,9 @@ function PortrayalFailedBadge({ profile }: { profile: Profile }) {
     <span
       className="inline-block rounded-full px-2 py-0.5 text-xs font-bold whitespace-nowrap text-white"
       style={{ background: "var(--accent)" }}
-      aria-label="状況指定失敗（指定した姿・状況に当たる資料がありませんでした。バイアスは無効になっています）"
+      aria-label="指定した姿・状況は使われていません（合う資料がありませんでした）"
     >
-      ⚠ 状況指定失敗
+      ⚠ 指定した姿・状況は無効です
     </span>
   );
 }
@@ -945,38 +1416,715 @@ function PortrayalFailedBadge({ profile }: { profile: Profile }) {
 function portrayalCheckedLabels(profile: Profile): string[] {
   const checks = profile.background.portrayal_focus_checks;
   const labels: string[] = [];
-  if (checks?.link_summary) labels.push("参考リンク");
-  if (checks?.video_transcript) labels.push("参考動画");
+  if (checks?.link_summary) labels.push("参考資料URL");
+  if (checks?.video_transcript) labels.push("参考動画URL");
   return labels;
 }
 
 function PreparationChecklist({ profile }: { profile: Profile }) {
-  const rows: { label: string; state: string; reason: string | null }[] = [
-    { label: "画像", state: profile.preparation.image, reason: profile.preparation_errors.image },
-    { label: "参考リンク要約", state: profile.preparation.link_summary, reason: profile.preparation_errors.link_summary },
-    { label: "挨拶文", state: profile.preparation.greeting, reason: profile.preparation_errors.greeting },
-    { label: "参考動画", state: profile.preparation.video, reason: profile.preparation_errors.video },
+  const open = profile.open_auto_generation_kinds ?? [];
+  const stale = profile.auto_generation_stale;
+  const rows: {
+    label: string;
+    state: string;
+    reason: string | null;
+    running: boolean;
+    staleChange: boolean;
+  }[] = [
+    { label: "画像", state: profile.preparation.image, reason: profile.preparation_errors.image, running: profile.preparation.image === "pending", staleChange: false },
+    { label: "参考資料の要約", state: profile.preparation.link_summary, reason: profile.preparation_errors.link_summary, running: open.includes("link_summary"), staleChange: !!(stale?.links || (stale?.portrayal && profile.background.links.length > 0)) },
+    { label: "挨拶文", state: profile.preparation.greeting, reason: profile.preparation_errors.greeting, running: open.includes("trial_conversation"), staleChange: !!stale?.background },
+    { label: "参考動画の取り込み", state: profile.preparation.video, reason: profile.preparation_errors.video, running: open.includes("video_transcript"), staleChange: !!(stale?.video || (stale?.portrayal && (profile.background.video_urls ?? []).length > 0)) },
   ];
-  const labelFor = (s: string) => (s === "done" ? "完了" : s === "pending" ? "準備中" : s === "failed" ? "失敗" : "対象外");
+  const labelFor = (r: (typeof rows)[number]) =>
+    r.state === "failed"
+      ? "失敗"
+      : r.running
+        ? "生成中"
+        : r.state === "pending"
+          ? "まだ作られていません（「自動生成」でプレビューを作り、保存で採用できます）"
+          : r.state === "done"
+            ? r.staleChange
+              ? "完了（作り直しが必要な変更があります）"
+              : "完了"
+            : "対象外";
+  const notGenerated = autoGenerationNotGeneratedLabels(profile);
   return (
     <ul className="mt-2 space-y-1 text-sm">
       {rows.map((r) => (
         <li key={r.label} className="flex flex-wrap items-center gap-2">
-          <span aria-hidden="true">{r.state === "done" ? "✓" : r.state === "pending" ? "…" : r.state === "failed" ? "✕" : "−"}</span>
-          <span>{r.label}: {labelFor(r.state)}</span>
+          <span aria-hidden="true">{r.state === "done" && !r.staleChange ? "✓" : r.state === "failed" ? "✕" : r.state === "none" ? "−" : "…"}</span>
+          <span>{r.label}: {labelFor(r)}</span>
           {r.state === "failed" && (
-            <span style={{ color: "var(--accent)" }}>理由: {r.reason ?? "理由不明"}</span>
+            <span style={{ color: "var(--accent)" }}>
+              <FailureReason
+                reason={r.reason}
+                message={r.label === "画像" ? "画像の生成に失敗しました。「見た目」の「画像を生成」で作り直せます。" : `${r.label}の生成に失敗しました。キャラクター設定欄の下の「自動生成」で作り直せます（プレビュー表示、保存で採用）。`}
+              />
+            </span>
           )}
         </li>
       ))}
       <li className="pt-1 font-semibold">
-        {profile.preparation.status === "ready"
-          ? "全て完了して利用可能です"
-          : profile.preparation.status === "needs_attention"
-            ? "失敗した項目があります。下の「再試行」か代替手段で対応してください"
-            : "準備が完了すると「利用可能」になります"}
+        {profile.preparation.status === "needs_attention"
+          ? "失敗した項目があります。下の「失敗した項目」から作り直せます"
+          : notGenerated.length > 0
+            ? "作り直しが必要な項目があります。キャラクター設定欄の下の「自動生成」でプレビューを作り、保存で採用できます"
+            : profile.preparation.status === "ready"
+              ? "全て完了しています"
+              : "生成が完了すると「準備完了」になります"}
       </li>
     </ul>
+  );
+}
+
+// 自動生成プレビュー方式 (2026-12-21): the single 「自動生成」 button
+// — on both the create and edit screens directly under the
+// キャラクター設定 section — no longer saves first. Pressing it
+// generates a PREVIEW from the form input exactly as typed (create:
+// no profile is made and no card appears; edit: the stored profile
+// is untouched), the result is shown as a preview in the panel, and
+// it reaches the profile only when the user saves （採用するには
+// 保存が必要です). Discarding the preview means a later save
+// applies nothing. Saving alone never starts auto-generation, and
+// manual fields are never overwritten by an adopted preview.
+type AutoGenPreviewRequest = ApiResponse<
+  typeof api,
+  "getAutoGenerationPreview"
+>["requests"][number];
+type AutoGenPreviewKind = AutoGenPreviewRequest["kind"];
+
+const AUTO_GEN_KIND_LABELS: Record<AutoGenPreviewKind, string> = {
+  link_summary: "参考資料の要約",
+  trial_conversation: "挨拶文・口調・フレーバー",
+  flavor_examples: "フレーバー例文",
+  video_transcript: "参考動画の取り込み",
+};
+
+// Preview state shared by the create and edit screens: the preview
+// group id (+ the form snapshot it was generated from, for the
+// stale-input warning), polling while generation runs, and the
+// start / discard / adopt-on-save operations. The group id is also
+// persisted in the create/edit drafts by the screens, so a reload
+// during generation restores the preview.
+function useAutoGenerationPreview() {
+  const queryClient = useQueryClient();
+  const [group, setGroup] = useState<string | null>(null);
+  const [snapshot, setSnapshot] = useState<string | null>(null);
+  const [starting, setStarting] = useState(false);
+  const [discarding, setDiscarding] = useState(false);
+  const [error, setError] = useState("");
+  const query = useQuery({
+    queryKey: ["autogen-preview", group],
+    queryFn: () =>
+      api.getAutoGenerationPreview({ preview_group: group as string }),
+    enabled: !!group,
+    refetchInterval: (q) =>
+      (q.state.data?.requests ?? []).some(
+        (r) =>
+          !r.discarded &&
+          !r.adopted &&
+          (r.status === "pending" || r.status === "processing"),
+      )
+        ? 3000
+        : false,
+  });
+  const requests = (query.data?.requests ?? []).filter((r) => !r.discarded);
+  const active = requests.filter((r) => !r.adopted);
+  const running = active.some(
+    (r) => r.status === "pending" || r.status === "processing",
+  );
+  const clear = () => {
+    setGroup(null);
+    setSnapshot(null);
+    setError("");
+  };
+  const start = async (
+    profileId: string | null,
+    name: string,
+    data: ReturnType<typeof formToData>,
+    snapshotJson: string,
+  ) => {
+    setStarting(true);
+    setError("");
+    try {
+      // A previous preview (failed, or completed but not adopted) is
+      // discarded first: the new press is a fresh preview of the
+      // current input, and the old one must not be adopted by a
+      // later save.
+      if (group) {
+        await api
+          .discardAutoGenerationPreview({ preview_group: group })
+          .catch(() => undefined);
+      }
+      const r = await api.startAutoGenerationPreview({
+        profile_id: profileId,
+        name,
+        data,
+      });
+      setGroup(r.preview_group);
+      setSnapshot(snapshotJson);
+      void queryClient.invalidateQueries({
+        queryKey: ["autogen-preview", r.preview_group],
+      });
+    } catch (e) {
+      setError(
+        e instanceof Error
+          ? e.message
+          : "自動生成を開始できませんでした。もう一度お試しください。",
+      );
+    } finally {
+      setStarting(false);
+    }
+  };
+  const discard = async () => {
+    if (!group) return;
+    setDiscarding(true);
+    setError("");
+    try {
+      await api.discardAutoGenerationPreview({ preview_group: group });
+      clear();
+    } catch (e) {
+      setError(
+        e instanceof Error ? e.message : "プレビューの破棄に失敗しました。",
+      );
+    } finally {
+      setDiscarding(false);
+    }
+  };
+  // Adopt the preview into the just-saved profile. Completed items
+  // apply; pending ones stay in the group so a later save (after
+  // they complete) adopts them. When nothing adoptable remains —
+  // only failures, or everything adopted — the leftovers are
+  // discarded and the preview clears.
+  const applyAndSettle = async (
+    profileId: string,
+  ): Promise<{
+    appliedKinds: AutoGenPreviewKind[];
+    remaining: { kind: AutoGenPreviewKind; status: string }[];
+  } | null> => {
+    if (!group) return null;
+    const r = await api.applyAutoGenerationPreview({
+      profile_id: profileId,
+      preview_group: group,
+    });
+    const fresh = await query.refetch().catch(() => null);
+    const left = (fresh?.data?.requests ?? []).filter(
+      (x) => !x.discarded && !x.adopted,
+    );
+    const keep = left.some(
+      (x) =>
+        x.status === "pending" ||
+        x.status === "processing" ||
+        x.status === "completed",
+    );
+    if (!keep) {
+      await api
+        .discardAutoGenerationPreview({ preview_group: group })
+        .catch(() => undefined);
+      clear();
+    }
+    return { appliedKinds: r.applied_kinds, remaining: r.remaining };
+  };
+  const restore = (g: string | null, snap: string | null) => {
+    if (!g) return;
+    setGroup(g);
+    setSnapshot(snap);
+  };
+  return {
+    group,
+    snapshot,
+    setSnapshot,
+    requests,
+    active,
+    running,
+    starting,
+    discarding,
+    error,
+    setError,
+    start,
+    discard,
+    clear,
+    restore,
+    applyAndSettle,
+  };
+}
+
+type AutoGenPreviewState = ReturnType<typeof useAutoGenerationPreview>;
+
+// Manual fields of the form on screen: an adopted preview never
+// overwrites these, and the preview annotates them as such.
+function manualSpeechKeysOf(form: FormState): Set<string> {
+  const out = new Set<string>();
+  for (const [key, source] of Object.entries(form.speechSources)) {
+    if (source === "manual") out.add(key);
+  }
+  return out;
+}
+
+function manualFlavorLabelsOf(form: FormState): Set<string> {
+  return new Set(
+    form.flavorTraits
+      .filter((t) => t.source === "manual" && t.label.trim())
+      .map((t) => t.label.trim()),
+  );
+}
+
+// One completed preview result, rendered readably: summary, greeting,
+// speech fields (manual ones annotated as not adopted), flavor
+// traits, video notes, example lines, unreadable URLs.
+function AutoGenPreviewResult({
+  request,
+  manualSpeechKeys,
+  manualFlavorLabels,
+}: {
+  request: AutoGenPreviewRequest;
+  manualSpeechKeys: Set<string>;
+  manualFlavorLabels: Set<string>;
+}) {
+  let parsed: Record<string, unknown> = {};
+  if (request.result) {
+    try {
+      const v = JSON.parse(request.result) as unknown;
+      if (v && typeof v === "object" && !Array.isArray(v))
+        parsed = v as Record<string, unknown>;
+    } catch {
+      if (request.kind === "trial_conversation")
+        parsed = { greeting: request.result };
+    }
+  }
+  const str = (v: unknown): string =>
+    typeof v === "string" && v.trim() ? v.trim() : "";
+  const strList = (v: unknown): string[] =>
+    Array.isArray(v)
+      ? v.filter((x): x is string => typeof x === "string" && !!x.trim())
+      : [];
+  const speechObj =
+    parsed.speech &&
+    typeof parsed.speech === "object" &&
+    !Array.isArray(parsed.speech)
+      ? (parsed.speech as Record<string, unknown>)
+      : {};
+  const speechRows: { key: string; label: string; value: string }[] = [
+    { key: "first_person", label: "一人称", value: str(parsed.first_person) || str(speechObj.first_person) },
+    { key: "second_person", label: "二人称", value: str(parsed.second_person) || str(speechObj.second_person) },
+    { key: "call_user_as", label: "私の呼び方", value: str(parsed.call_user_as) || str(speechObj.call_user_as) },
+    { key: "catchphrase", label: "口癖", value: str(parsed.catchphrase) || str(speechObj.catchphrase) },
+    { key: "memo", label: "語尾・口調メモ", value: str(parsed.memo) || str(speechObj.memo) },
+    { key: "style", label: "話し方の説明", value: str(parsed.style) || str(speechObj.style) },
+  ].filter((r) => r.value);
+  const flavorObj =
+    parsed.flavor &&
+    typeof parsed.flavor === "object" &&
+    !Array.isArray(parsed.flavor)
+      ? (parsed.flavor as Record<string, unknown>)
+      : null;
+  const traitList = (
+    Array.isArray(parsed.flavor_traits)
+      ? parsed.flavor_traits
+      : flavorObj && Array.isArray(flavorObj.traits)
+        ? flavorObj.traits
+        : Array.isArray(parsed.traits)
+          ? parsed.traits
+          : []
+  ).filter(
+    (t): t is Record<string, unknown> =>
+      !!t && typeof t === "object" && !Array.isArray(t),
+  );
+  // Flavor example lines, keyed by trait id (or label for traits the
+  // preview itself created); the payload targets map ids to labels.
+  const targetLabels = new Map<string, string>();
+  try {
+    const payload = JSON.parse(request.payload) as Record<string, unknown>;
+    if (Array.isArray(payload.targets)) {
+      for (const t of payload.targets as Record<string, unknown>[]) {
+        if (typeof t.id === "string" && typeof t.label === "string")
+          targetLabels.set(t.id, t.label);
+      }
+    }
+  } catch {
+    // Labels fall back to the result keys.
+  }
+  const examplesByTrait: { label: string; lines: string[] }[] = [];
+  const examplesObj =
+    parsed.examples_by_trait &&
+    typeof parsed.examples_by_trait === "object" &&
+    !Array.isArray(parsed.examples_by_trait)
+      ? (parsed.examples_by_trait as Record<string, unknown>)
+      : parsed.flavor_examples &&
+          typeof parsed.flavor_examples === "object" &&
+          !Array.isArray(parsed.flavor_examples)
+        ? (parsed.flavor_examples as Record<string, unknown>)
+        : null;
+  if (examplesObj) {
+    for (const [key, v] of Object.entries(examplesObj)) {
+      const lines = strList(v);
+      if (lines.length > 0)
+        examplesByTrait.push({ label: targetLabels.get(key) ?? key, lines });
+    }
+  }
+  const greeting =
+    str(parsed.greeting) ||
+    str(parsed.text) ||
+    str(parsed.trial_text) ||
+    str(parsed.greeting_text);
+  const catchphrases = strList(parsed.catchphrases);
+  const unreadable = [
+    ...strList(parsed.unreadable_links),
+    ...strList(parsed.unreadable_videos),
+  ];
+  const hasContent =
+    !!str(parsed.summary) ||
+    !!greeting ||
+    speechRows.length > 0 ||
+    traitList.length > 0 ||
+    !!str(parsed.video_notes) ||
+    catchphrases.length > 0 ||
+    examplesByTrait.length > 0 ||
+    unreadable.length > 0 ||
+    !!str(parsed.avatar_memory) ||
+    parsed.portrayal_focus_no_match === true;
+  if (!hasContent)
+    return (
+      <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>
+        （表示できる内容がありませんでした）
+      </p>
+    );
+  return (
+    <div className="mt-1 space-y-2 text-sm">
+      {str(parsed.summary) && (
+        <div>
+          <p className="font-semibold">参考資料の要約</p>
+          <p className="whitespace-pre-wrap break-words">{str(parsed.summary)}</p>
+        </div>
+      )}
+      {greeting && (
+        <div>
+          <p className="font-semibold">挨拶文</p>
+          <p className="whitespace-pre-wrap break-words">{greeting}</p>
+        </div>
+      )}
+      {speechRows.length > 0 && (
+        <ul className="space-y-0.5">
+          {speechRows.map((r) => (
+            <li key={r.key} className="break-words">
+              <span style={{ color: "var(--dim)" }}>{r.label}:</span>{" "}
+              {r.value}
+              {manualSpeechKeys.has(r.key) && (
+                <span className="ml-1 text-xs font-semibold" style={{ color: "var(--gold)" }}>
+                  （手で入力したため上書きされません）
+                </span>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {catchphrases.length > 0 && (
+        <p className="break-words">
+          <span style={{ color: "var(--dim)" }}>口癖の候補:</span>{" "}
+          {catchphrases.join("／")}
+        </p>
+      )}
+      {traitList.length > 0 && (
+        <div>
+          <p className="font-semibold">フレーバー項目</p>
+          <ul className="list-disc space-y-1 pl-5">
+            {traitList.map((t, i) => {
+              const label = str(t.label) || str(t.name) || "（名前なし）";
+              const examples = strList(t.examples);
+              const scenes = strList(t.scenes);
+              return (
+                <li key={`${label}-${i}`} className="break-words">
+                  {label}
+                  {manualFlavorLabels.has(label) && (
+                    <span className="ml-1 text-xs font-semibold" style={{ color: "var(--gold)" }}>
+                      （手で作った項目のため上書きされません）
+                    </span>
+                  )}
+                  {scenes.length > 0 && (
+                    <span style={{ color: "var(--dim)" }}>
+                      （場面: {scenes.join("・")}）
+                    </span>
+                  )}
+                  {examples.length > 0 && (
+                    <span className="block" style={{ color: "var(--dim)" }}>
+                      例文: {examples.join("／")}
+                    </span>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+      {examplesByTrait.length > 0 && (
+        <div>
+          <p className="font-semibold">フレーバー例文</p>
+          <ul className="list-disc space-y-1 pl-5">
+            {examplesByTrait.map((e) => (
+              <li key={e.label} className="break-words">
+                {e.label}: {e.lines.join("／")}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {str(parsed.video_notes) && (
+        <div>
+          <p className="font-semibold">参考動画から読み取れた口調の特徴</p>
+          <p className="whitespace-pre-wrap break-words">{str(parsed.video_notes)}</p>
+        </div>
+      )}
+      {str(parsed.avatar_memory) && (
+        <div>
+          <p className="font-semibold">このアバターだけの記憶（整理後）</p>
+          <p className="whitespace-pre-wrap break-words">{str(parsed.avatar_memory)}</p>
+        </div>
+      )}
+      {unreadable.length > 0 && (
+        <div>
+          <p className="font-semibold" style={{ color: "var(--accent)" }}>
+            読み取れなかったURL
+          </p>
+          <ul className="list-disc space-y-0.5 pl-5">
+            {unreadable.map((u) => (
+              <li key={u} className="break-all">{u}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {parsed.portrayal_focus_no_match === true && (
+        <p className="font-semibold" style={{ color: "var(--accent)" }}>
+          ⚠ 指定した姿・状況に合う資料がありませんでした
+          {str(parsed.portrayal_focus_no_match_reason) &&
+            `（${str(parsed.portrayal_focus_no_match_reason)}）`}
+          。内容は資料全体から作られています。
+        </p>
+      )}
+    </div>
+  );
+}
+
+function AutoGenerationPanel({
+  onRun,
+  running,
+  starting,
+  disabled,
+  notGeneratedLabels,
+  failedItems,
+  error,
+  note,
+  preview,
+  previewStaleInput,
+  manualSpeechKeys,
+  manualFlavorLabels,
+}: {
+  onRun: () => void;
+  running: boolean;
+  starting: boolean;
+  disabled?: boolean;
+  notGeneratedLabels: string[];
+  failedItems: { label: string; reason: string | null }[];
+  error?: string;
+  note: string;
+  preview: AutoGenPreviewState;
+  previewStaleInput: boolean;
+  manualSpeechKeys: Set<string>;
+  manualFlavorLabels: Set<string>;
+}) {
+  const previewFailed = preview.active.filter((r) => r.status === "failed");
+  const previewRunning = preview.running;
+  const hasPreview = preview.requests.length > 0;
+  return (
+    <section
+      aria-label="自動生成"
+      className="mt-3 rounded-xl p-3"
+      style={{
+        border: "2px solid var(--gold)",
+        background: "color-mix(in srgb, var(--gold) 8%, var(--surface))",
+      }}
+    >
+      <div className="flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          aria-label="自動生成する"
+          className="rounded-lg px-5 py-2.5 text-sm font-bold text-white disabled:opacity-60"
+          style={{ background: "var(--accent)" }}
+          disabled={disabled || running || starting || previewRunning}
+          onClick={onRun}
+        >
+          {starting
+            ? "開始中…"
+            : running || previewRunning
+              ? "生成中…"
+              : failedItems.length > 0 || previewFailed.length > 0
+                ? "自動生成（作り直す）"
+                : "自動生成"}
+        </button>
+        <p className="min-w-0 flex-1 text-sm">
+          参考資料の要約・挨拶文・口調・フレーバー・参考動画の取り込みを、必要なものだけまとめて生成し、プレビュー表示します。
+          <span className="font-semibold">
+            採用するには保存が必要です。
+          </span>
+        </p>
+      </div>
+      <p className="mt-1.5 text-xs" style={{ color: "var(--dim)" }}>
+        {note}
+      </p>
+      {notGeneratedLabels.length > 0 && !running && !previewRunning && (
+        <p
+          className="mt-2 rounded-lg px-3 py-2 text-sm font-bold"
+          style={{
+            background: "color-mix(in srgb, var(--gold) 16%, var(--surface))",
+            border: "1.5px solid var(--gold)",
+          }}
+          role="status"
+        >
+          ⚠ 作り直しが必要な項目があります（{notGeneratedLabels.join("・")}）。「自動生成」でプレビューを作れます。
+        </p>
+      )}
+      {(running || previewRunning) && (
+        <p className="mt-2 text-sm font-semibold" role="status">
+          生成中です。完了するとプレビューが表示されます（まだ保存されていません）。
+        </p>
+      )}
+      {failedItems.length > 0 && !running && !hasPreview && (
+        <div
+          className="mt-2 rounded-lg px-3 py-2 text-sm"
+          style={{
+            background: "var(--surface)",
+            border: "1.5px solid var(--accent)",
+          }}
+          role="status"
+        >
+          <p className="font-bold" style={{ color: "var(--accent)" }}>
+            自動生成に失敗した項目があります。「自動生成」で作り直せます。
+          </p>
+          <ul className="mt-1 list-disc space-y-1 pl-5">
+            {failedItems.map((f) => (
+              <li key={f.label}>
+                {f.label}:{" "}
+                <FailureReason
+                  reason={f.reason}
+                  message="生成に失敗しました。"
+                />
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {hasPreview && (
+        <div
+          className="mt-3 rounded-lg p-3"
+          style={{
+            background: "var(--surface)",
+            border: "2px solid var(--teal)",
+          }}
+          aria-label="自動生成プレビュー"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <h4 className="font-display text-base font-bold">
+              自動生成プレビュー
+            </h4>
+            <span
+              className="rounded-full px-2 py-0.5 text-xs font-bold text-white"
+              style={{ background: "var(--gold)" }}
+            >
+              未保存
+            </span>
+            <span className="min-w-0 flex-1" />
+            <button
+              type="button"
+              aria-label="プレビューを破棄する"
+              className="rounded-lg px-3 py-1.5 text-xs font-bold disabled:opacity-60"
+              style={{
+                border: "1.5px solid var(--border)",
+                background: "var(--surface-alt)",
+              }}
+              disabled={preview.discarding}
+              onClick={() => void preview.discard()}
+            >
+              {preview.discarding ? "破棄中…" : "プレビューを破棄"}
+            </button>
+          </div>
+          <p className="mt-1 text-sm font-bold">
+            採用するには保存が必要です。破棄すると、保存しても反映されません。
+          </p>
+          {previewStaleInput && (
+            <p
+              className="mt-2 rounded-lg px-3 py-2 text-sm font-semibold"
+              style={{
+                background:
+                  "color-mix(in srgb, var(--gold) 16%, var(--surface))",
+                border: "1.5px solid var(--gold)",
+              }}
+              role="status"
+            >
+              ⚠ 入力が変わっています。プレビューは変更前の入力で作られた内容で、このまま保存するとその内容が採用されます。作り直す場合は「自動生成」を押してください。
+            </p>
+          )}
+          <ul className="mt-2 space-y-3">
+            {preview.requests.map((r) => (
+              <li
+                key={r.id}
+                className="rounded-lg p-2.5"
+                style={{ border: "1px solid var(--border)" }}
+              >
+                <p className="flex flex-wrap items-center gap-2 text-sm font-bold">
+                  {AUTO_GEN_KIND_LABELS[r.kind]}
+                  <span
+                    className="rounded-full px-2 py-0.5 text-xs font-bold text-white"
+                    style={{
+                      background: r.adopted
+                        ? "var(--teal)"
+                        : r.status === "completed"
+                          ? "var(--teal)"
+                          : r.status === "failed"
+                            ? "var(--accent)"
+                            : "var(--gold)",
+                    }}
+                  >
+                    {r.adopted
+                      ? "採用済み"
+                      : r.status === "completed"
+                        ? "プレビュー"
+                        : r.status === "failed"
+                          ? "失敗"
+                          : "生成中…"}
+                  </span>
+                </p>
+                {r.status === "completed" && (
+                  <AutoGenPreviewResult
+                    request={r}
+                    manualSpeechKeys={manualSpeechKeys}
+                    manualFlavorLabels={manualFlavorLabels}
+                  />
+                )}
+                {r.status === "failed" && !r.adopted && (
+                  <p className="mt-1 text-sm" style={{ color: "var(--accent)" }}>
+                    <FailureReason
+                      reason={r.reason}
+                      message="生成に失敗しました。"
+                    />
+                    保存してもこの項目は採用されません。「自動生成」で作り直せます。
+                  </p>
+                )}
+                {(r.status === "pending" || r.status === "processing") && (
+                  <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>
+                    生成中です。完了前に保存してもこの項目は採用されません。完了後にもう一度保存すると採用されます。
+                  </p>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {(error || preview.error) && (
+        <p className="mt-2 text-sm font-semibold" style={{ color: "var(--accent)" }} role="alert">
+          {error || preview.error}
+        </p>
+      )}
+    </section>
   );
 }
 
@@ -1053,20 +2201,10 @@ function CardAvatarImage({
           border: `1.5px solid ${color}`,
         }}
       >
-        <img
-          src={src}
-          alt=""
-          aria-hidden="true"
-          loading="lazy"
-          decoding="async"
-          className="absolute inset-0 h-full w-full scale-110 object-cover opacity-40 blur-lg"
-        />
-        <img
+        <FramedImage
           src={src}
           alt={`${profile.name}の画像`}
-          loading="lazy"
-          decoding="async"
-          className="relative h-full w-full object-contain"
+          blurClass="blur-lg"
         />
       </div>
     );
@@ -1136,6 +2274,12 @@ async function copyPhraseText(
   return "manual";
 }
 
+// 今のアバターを取り込む canned phrase: the Space cannot read the
+// live avatar, so pasting this into chat is how the current avatar
+// gets registered as a profile (and switching to it makes it active).
+const IMPORT_CURRENT_AVATAR_PHRASE =
+  "アバター総合管理で現在のアバターの取り込みリクエストを作成しました。チャットで現在のアバターをプロファイルとして取り込んでください。";
+
 // CR-04: canned-phrase box. Pasting the phrase into chat is the formal
 // trigger for switch / apply requests (no polling). Shown right after a
 // request is created and, while the request stays open, on the detail
@@ -1145,7 +2289,11 @@ function PhraseBox({
   kind = "switch",
 }: {
   phrase: string;
-  kind?: "switch" | "apply";
+  // "import" is the 今のアバターを取り込む request phrase shown from
+  // the list screen; the chat side does the actual import. Image
+  // generation needs no phrase anymore (it runs in-app, preview ->
+  // adopt), so there is no image phrase kind.
+  kind?: "switch" | "apply" | "import";
 }) {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "manual">(
     "idle",
@@ -1170,16 +2318,15 @@ function PhraseBox({
       style={{ background: "var(--surface-alt)", border: "1.5px solid var(--gold)" }}
     >
       <p className="text-sm font-semibold">
-        {kind === "apply"
-          ? "この定型文をチャットに貼って送信すると、すぐに反映されます"
-          : "この定型文をチャットに貼って送信すると、すぐに切り替わります"}
-      </p>
-      <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>
-        アプリからチャットへ直接送る機能はないため、この定型文をコピーしてチャットに貼るのが正式な依頼方法です。
+        {kind === "import"
+          ? "この文をチャットに貼ると、今のアバターが登録されます。"
+          : kind === "apply"
+              ? "この文をチャットに貼って送信すると、今のアバターに反映されます。"
+              : "この文をチャットに貼って送信すると、切り替わります。"}
       </p>
       <textarea
         ref={textRef}
-        aria-label="定型文"
+        aria-label="チャットに貼る文"
         readOnly
         value={phrase}
         rows={3}
@@ -1194,14 +2341,14 @@ function PhraseBox({
       <div className="mt-2 flex flex-wrap items-center gap-2">
         <button
           type="button"
-          aria-label="定型文をコピー"
+          aria-label="文をコピー"
           className="rounded-lg px-3 py-1.5 text-sm font-semibold text-white"
           style={{ background: "var(--accent)" }}
           onClick={async () => {
             setCopyState(await copyPhraseText(phrase, textRef.current));
           }}
         >
-          {copyState === "copied" ? "コピーしました" : "定型文をコピー"}
+          {copyState === "copied" ? "コピーしました" : "文をコピー"}
         </button>
         {copyState === "copied" && (
           <span className="text-xs font-semibold" style={{ color: "var(--teal)" }}>
@@ -1211,7 +2358,7 @@ function PhraseBox({
       </div>
       {copyState === "manual" && (
         <p className="mt-2 text-xs font-semibold" style={{ color: "var(--accent)" }}>
-          自動コピーがこの環境でブロックされました。上の定型文は選択済みですので、そのままコピー（スマホは長押し→コピー、PCは Ctrl+C / ⌘+C）してチャットに貼ってください。
+          自動でコピーできませんでした。選択中の文をコピー（スマホは長押し、PCは Ctrl+C / ⌘+C）して、チャットに貼ってください。
         </p>
       )}
     </div>
@@ -1226,11 +2373,31 @@ function SwitchStatusPanel({
   onRequestDeleted?: (r: SwitchRequest) => void;
 }) {
   if (requests.length === 0) return null;
+  const isOpen = (r: SwitchRequest) =>
+    r.status === "pending" || r.status === "processing";
+  const openCount = requests.filter(isOpen).length;
+  // Open requests first: the panel also carries recent history, and a
+  // pending switch must not sit buried under completed ones. The
+  // heading count is the open count (history included in the list
+  // below is labelled as such), so 「切替待ち 6件」 never overstates
+  // how many switches are actually waiting.
+  const ordered = [
+    ...requests.filter(isOpen),
+    ...requests.filter((r) => !isOpen(r)),
+  ];
   return (
-    <section aria-label="切替リクエストの状態" className="mt-4">
-      <h2 className="font-display text-base font-bold">切替リクエスト</h2>
+    <CollapsiblePanel
+      title={
+        openCount > 0
+          ? `切替待ち（履歴を含む全${requests.length}件）`
+          : "切り替えの履歴"
+      }
+      count={openCount > 0 ? openCount : requests.length}
+      ariaLabel="切り替えの状態"
+      defaultOpen={openCount > 0}
+    >
       <ul className="mt-2 space-y-2">
-        {requests.map((r) => (
+        {ordered.map((r) => (
           <li
             key={r.id}
             className="rounded-xl p-3"
@@ -1245,7 +2412,7 @@ function SwitchStatusPanel({
               {canDeleteRequest(r.status) && (
                 <span className="ml-auto">
                   <RequestDeleteButton
-                    ariaSubject={`「${r.profile_name}」への切替リクエスト`}
+                    ariaSubject={`「${r.profile_name}」への切り替え`}
                     deleteFn={async () =>
                       await api.deleteSwitchRequest({ request_id: r.id })
                     }
@@ -1254,9 +2421,12 @@ function SwitchStatusPanel({
                 </span>
               )}
             </div>
-            {r.status === "failed" && r.reason && (
+            {r.status === "failed" && (
               <p className="mt-1 text-sm" style={{ color: "var(--accent)" }}>
-                失敗理由: {r.reason}
+                <FailureReason
+                  reason={r.reason}
+                  message="切り替えに失敗しました。一覧のカードからもう一度切り替えてください。"
+                />
               </p>
             )}
             {(r.status === "pending" || r.status === "processing") && (
@@ -1265,7 +2435,7 @@ function SwitchStatusPanel({
           </li>
         ))}
       </ul>
-    </section>
+    </CollapsiblePanel>
   );
 }
 
@@ -1299,62 +2469,22 @@ function SpeechSourceBadge({
       className="inline-block rounded-full px-2 py-0.5 text-xs font-bold text-white"
       style={{ background: isManual ? "var(--gold)" : "var(--teal)" }}
     >
-      {isManual ? "手動指定" : "自動生成"}
+      {isManual ? "手で入力" : "自動生成"}
     </span>
   );
 }
 
-function TuningSlider({
-  label,
-  value,
-  onChange,
-  lowLabel,
-  highLabel,
-}: {
-  label: string;
-  value: number;
-  onChange: (v: number) => void;
-  lowLabel: string;
-  highLabel: string;
-}) {
-  return (
-    <div>
-      <label className="flex items-center justify-between text-sm font-semibold">
-        <span>{label}</span>
-        <span aria-hidden="true">
-          {"●".repeat(value)}
-          {"○".repeat(5 - value)} {value}/5
-        </span>
-      </label>
-      <input
-        type="range"
-        min={1}
-        max={5}
-        step={1}
-        value={value}
-        aria-label={`${label}（5段階）`}
-        className="w-full"
-        onChange={(e) => onChange(Number(e.target.value))}
-      />
-      <div className="flex justify-between text-xs" style={{ color: "var(--dim)" }}>
-        <span>{lowLabel}</span>
-        <span>{highLabel}</span>
-      </div>
-    </div>
-  );
-}
-
 // CR-12: badge shown on a trait whose examples will be auto-generated:
-// 「例文を自動作成」 is on but no example line is stored yet. Saving the
-// profile queues a flavor_examples request; the badge clears once the
-// chat side writes examples back (or the user types their own).
+// 「例文を自動生成」 is on but no example line is stored yet. The
+// 「自動生成」 button queues a flavor_examples request for it; the
+// badge clears once examples are written back (or typed by hand).
 export function AutoExamplesPendingBadge() {
   return (
     <span
       className="inline-block rounded-full px-2 py-0.5 text-xs font-bold text-white"
       style={{ background: "var(--gold)" }}
     >
-      自動作成待ち
+      例文は未作成
     </span>
   );
 }
@@ -1394,7 +2524,7 @@ function FlavorTraitsEditor({
     <div className="space-y-3">
       {traits.length === 0 && (
         <p className="text-sm" style={{ color: "var(--dim)" }}>
-          フレーバー項目はまだありません。背景リンクの要約や挨拶文の生成で自動で入るほか、下のボタンから手動で追加できます。
+          まだ項目がありません。「自動生成」で作るか、下のボタンから追加できます。
         </p>
       )}
       {traits.map((t, idx) => {
@@ -1415,18 +2545,17 @@ function FlavorTraitsEditor({
                 type="checkbox"
                 className="h-5 w-5"
                 checked={t.enabled}
-                aria-label={`フレーバー項目「${t.label || "名称未設定"}」を有効にする`}
+                aria-label={`フレーバー項目「${t.label || "名前未設定"}」を有効にする`}
                 onChange={(e) => update(idx, { enabled: e.target.checked })}
               />
               有効
             </label>
             <SpeechSourceBadge source={t.source} hasValue={!!t.label.trim() || t.examples.length > 0} />
-            <FlavorEffectiveBadge trait={t} globalLevel={globalLevel} />
             {traitNeedsAutoExamples(t) && <AutoExamplesPendingBadge />}
             <span className="flex-1" />
             <button
               type="button"
-              aria-label={`フレーバー項目「${t.label || "名称未設定"}」を削除`}
+              aria-label={`フレーバー項目「${t.label || "名前未設定"}」を削除`}
               className="rounded-lg px-2.5 py-1 text-xs font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98]"
               style={{ border: "1.5px solid var(--accent)", color: "var(--accent)", background: "var(--surface)" }}
               onClick={() => onChange(traits.filter((_, i) => i !== idx))}
@@ -1435,14 +2564,14 @@ function FlavorTraitsEditor({
             </button>
           </div>
           <div>
-            <label htmlFor={`ft-label-${idx}`} className="text-sm font-semibold">項目名（ラベル）</label>
+            <label htmlFor={`ft-label-${idx}`} className="text-sm font-semibold">項目名</label>
             <input
               id={`ft-label-${idx}`}
               className={inputCls}
               style={inputStyle}
               value={t.label}
               maxLength={200}
-              placeholder="例: 主さまを褒める／天才自慢と高笑い"
+              placeholder="例: 相手を褒める／得意分野で饒舌になる"
               onChange={(e) => update(idx, { label: e.target.value })}
             />
           </div>
@@ -1454,7 +2583,7 @@ function FlavorTraitsEditor({
               style={inputStyle}
               rows={2}
               value={t.examples.join("\n")}
-              placeholder={"例: 頑張りましたね、あるじ様"}
+              placeholder={"例: よく頑張ったね"}
               onChange={(e) => update(idx, { examples: e.target.value.split("\n") })}
             />
           </div>
@@ -1464,29 +2593,29 @@ function FlavorTraitsEditor({
                 type="checkbox"
                 className="h-5 w-5"
                 checked={t.auto_examples ?? false}
-                aria-label={`フレーバー項目「${t.label || "名称未設定"}」の例文を自動作成する`}
+                aria-label={`フレーバー項目「${t.label || "名前未設定"}」の例文を自動で作る`}
                 onChange={(e) => update(idx, { auto_examples: e.target.checked })}
               />
-              例文を自動作成
+              例文を自動で作る
             </label>
             <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>
-              オンで例文が未入力の項目は、保存時にチャット側へ例文の自動作成を依頼します（自動作成待ち）。あなたが例文を手で入れた項目は、自動作成で上書きされません。
+              例文が空の項目は「自動生成」で作れます。手で入れた例文は上書きされません。
             </p>
           </div>
           <div className="rounded-lg p-2" style={{ background: "var(--surface-alt)", border: "1px solid var(--border)" }}>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-sm font-semibold">この項目の頻度</span>
               <span className="text-xs font-semibold" style={{ color: freqDiffers ? "var(--gold)" : "var(--dim)" }}>
-                実効 {effFreq}/5 — {FLAVOR_LEVEL_DESCRIPTIONS[effFreq] ?? ""}
-                {t.frequency == null ? `（全体 ${globalLevel} に従う）` : freqDiffers ? `（全体 ${globalLevel} と異なる個別設定）` : "（個別設定）"}
+                現在の頻度 {effFreq}/5 — {FLAVOR_LEVEL_DESCRIPTIONS[effFreq] ?? ""}
+                {t.frequency == null ? "（全体に従う）" : freqDiffers ? "（全体と異なる）" : "（個別）"}
               </span>
             </div>
             {t.frequency == null ? (
               <div className="mt-2 flex flex-wrap items-center gap-2">
-                <span className="text-sm" style={{ color: "var(--dim)" }}>全体に従う（未設定）— 全体のバーを変えると、この項目も一緒に変わります。</span>
+                <span className="text-sm" style={{ color: "var(--dim)" }}>全体の頻度に従います。全体の設定を変えると、この項目も変わります。</span>
                 <button
                   type="button"
-                  aria-label={`フレーバー項目「${t.label || "名称未設定"}」の頻度を個別に設定する`}
+                  aria-label={`フレーバー項目「${t.label || "名前未設定"}」の頻度を個別に設定する`}
                   className="rounded-lg px-3 py-1.5 text-xs font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98]"
                   style={{ border: "1.5px solid var(--border)", background: "var(--surface)" }}
                   onClick={() => update(idx, { frequency: globalLevel })}
@@ -1506,7 +2635,7 @@ function FlavorTraitsEditor({
                   max={5}
                   step={1}
                   value={t.frequency}
-                  aria-label={`フレーバー項目「${t.label || "名称未設定"}」の頻度（0から5）`}
+                  aria-label={`フレーバー項目「${t.label || "名前未設定"}」の頻度（0から5）`}
                   className="w-full"
                   onChange={(e) => update(idx, { frequency: Number(e.target.value) })}
                 />
@@ -1514,12 +2643,12 @@ function FlavorTraitsEditor({
                   <span className="text-xs" style={{ color: "var(--dim)" }}>0: この項目は出さない ／ 3: 節目に自然に ／ 5: 頻繁に</span>
                   <button
                     type="button"
-                    aria-label={`フレーバー項目「${t.label || "名称未設定"}」の頻度を全体に従うに戻す`}
+                    aria-label={`フレーバー項目「${t.label || "名前未設定"}」の頻度を全体に従うに戻す`}
                     className="rounded-lg px-3 py-1.5 text-xs font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98]"
                     style={{ border: "1.5px solid var(--teal)", color: "var(--teal)", background: "var(--surface)" }}
                     onClick={() => update(idx, { frequency: null })}
                   >
-                    全体に従う（未設定）に戻す
+                    全体に従うに戻す
                   </button>
                 </div>
               </div>
@@ -1592,68 +2721,150 @@ function FlavorTraitsEditor({
 function ElementsEditor({
   elements,
   onChange,
+  disabled = false,
 }: {
   elements: Elements;
   onChange: (e: Elements) => void;
+  // 画像URL指定中は見た目の指定を使えない（相互排他）。
+  disabled?: boolean;
 }) {
-  return (
-    <div className="space-y-4">
-      {ELEMENT_DEFS.map(({ key, presets }) => {
+  // Only filled items (plus ones the user explicitly added) are expanded;
+  // the rest stay behind 「＋項目を追加」 chips so the editor stays short.
+  // The 背景 item is fixed to white and never shown, but its stored
+  // value is carried through untouched in `elements`.
+  const [added, setAdded] = useState<Set<string>>(new Set());
+  const defs = ELEMENT_DEFS.filter(({ key }) => key !== "背景");
+  // 画風 is always shown first (preset chips + free input) and 自由記述
+  // (multi-line free text for features no fixed item covers) always
+  // last, after the 「＋項目を追加」 chips; every other item keeps the
+  // add-on-demand behaviour in between.
+  const styleDef = defs.find(({ key }) => key === "画風");
+  const freeDef = defs.find(({ key }) => key === "自由記述");
+  const restDefs = defs.filter(
+    ({ key }) => key !== "画風" && key !== "自由記述",
+  );
+  const isVisible = (key: keyof Elements) =>
+    (elements[key] ?? "").trim().length > 0 || added.has(key);
+  const visibleRest = restDefs.filter(({ key }) => isVisible(key));
+  const visible = [...(styleDef ? [styleDef] : []), ...visibleRest];
+  const hidden = restDefs.filter(({ key }) => !isVisible(key));
+  const update = (key: keyof Elements, value: string) => {
+    setAdded((prev) => new Set(prev).add(key));
+    onChange({ ...elements, [key]: value });
+  };
+  const renderDef = ({ key, label = key, presets }: (typeof defs)[number]) => {
         const value = elements[key] ?? "";
-        const isBackground = key === "背景";
+        if (key === "自由記述") {
+          return (
+            <div key={key}>
+              <label htmlFor={`el-${key}`} className="text-sm font-semibold">
+                その他の特徴
+              </label>
+              <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>
+                上の項目にない特徴を書けます。画像の生成に使われます。
+              </p>
+              <textarea
+                id={`el-${key}`}
+                aria-label="その他の特徴"
+                className="mt-1.5 w-full rounded-lg px-3 py-2 text-sm"
+                style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
+                rows={3}
+                value={value}
+                disabled={disabled}
+                maxLength={1000}
+                placeholder="例: 背中に白い天使の翼、左手首に黒いシュシュ"
+                onChange={(e) => update(key, e.target.value)}
+              />
+            </div>
+          );
+        }
         return (
           <div key={key}>
-            <label
-              htmlFor={`el-${key}`}
-              className="text-sm font-semibold"
-            >
-              {key}
-              {isBackground && (
-                <span className="ml-2 text-xs font-normal" style={{ color: "var(--dim)" }}>
-                  生成側の仕様で当面は白固定です
-                </span>
-              )}
-            </label>
-            <div className="mt-1 flex flex-wrap gap-1.5">
-              {presets.map((p) => (
+            <div className="flex flex-wrap items-center gap-2">
+              <label htmlFor={`el-${key}`} className="text-sm font-semibold">
+                {label}
+              </label>
+              {key !== "画風" && !value.trim() && (
                 <button
-                  key={p}
                   type="button"
-                  aria-label={`${key}を「${p}」にする`}
-                  aria-pressed={value === p}
+                  disabled={disabled}
+                  aria-label={`${label}の項目を閉じる`}
+                  className="rounded-full px-2 py-0.5 text-xs font-semibold"
+                  style={{ border: "1px solid var(--border)", background: "var(--surface)" }}
+                  onClick={() =>
+                    setAdded((prev) => {
+                      const next = new Set(prev);
+                      next.delete(key);
+                      return next;
+                    })
+                  }
+                >
+                  閉じる
+                </button>
+              )}
+            </div>
+            <div className="mt-1 flex flex-wrap gap-1.5">
+              {presets.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  disabled={disabled}
+                  aria-label={`${label}を「${preset}」にする`}
+                  aria-pressed={value === preset}
                   className="rounded-full px-2.5 py-1 text-xs"
                   style={{
                     border: "1px solid var(--border)",
-                    background: value === p ? "var(--accent)" : "var(--surface)",
-                    color: value === p ? "var(--accent-ink)" : "var(--text)",
+                    background: value === preset ? "var(--accent)" : "var(--surface)",
+                    color: value === preset ? "var(--accent-ink)" : "var(--text)",
                   }}
-                  onClick={() => onChange({ ...elements, [key]: p })}
+                  onClick={() => update(key, preset)}
                 >
-                  {p}
+                  {preset}
                 </button>
               ))}
-              {value && !presets.includes(value) && (
-                <span
-                  className="rounded-full px-2.5 py-1 text-xs text-white"
-                  style={{ background: "var(--accent)" }}
-                >
-                  {value}
-                </span>
-              )}
             </div>
             <input
               id={`el-${key}`}
-              aria-label={`${key}（自由入力）`}
+              aria-label={`${label}（自由入力）`}
               className="mt-1.5 w-full rounded-lg px-3 py-2 text-sm"
               style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
               value={value}
-              disabled={isBackground}
-              placeholder="チップで選ぶか、自由に入力"
-              onChange={(e) => onChange({ ...elements, [key]: e.target.value })}
+              disabled={disabled}
+              placeholder="候補から選ぶか、自由に入力"
+              onChange={(e) => update(key, e.target.value)}
             />
           </div>
         );
-      })}
+  };
+  return (
+    <div className={`space-y-4 ${disabled ? "opacity-50" : ""}`}>
+      {visibleRest.length === 0 && (
+        <p className="text-sm" style={{ color: "var(--dim)" }}>
+          画風以外は、指定したい項目だけ追加できます。
+        </p>
+      )}
+      {visible.map(renderDef)}
+      {hidden.length > 0 && (
+        <div>
+          <p className="text-sm font-semibold">＋項目を追加</p>
+          <div className="mt-1.5 flex flex-wrap gap-1.5">
+            {hidden.map(({ key, label = key }) => (
+              <button
+                key={key}
+                type="button"
+                disabled={disabled}
+                aria-label={`${label}の項目を追加`}
+                className="rounded-full px-2.5 py-1 text-xs font-semibold shadow-sm transition hover:opacity-90 active:scale-[0.98] disabled:cursor-not-allowed"
+                style={{ border: "1.5px dashed var(--border)", background: "var(--surface-alt)" }}
+                onClick={() => setAdded((prev) => new Set(prev).add(key))}
+              >
+                ＋ {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      {freeDef && renderDef(freeDef)}
     </div>
   );
 }
@@ -1671,185 +2882,446 @@ function UploadIcon() {
 export const uploadButtonClass =
   "inline-flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm font-bold shadow-sm transition hover:opacity-90 hover:shadow active:scale-[0.98] active:opacity-80 focus-visible:outline-2";
 
+// Form sections (4区分): 1 キャラクター設定（手動入力・デフォルトで
+// 展開、畳める） 2 口調・特徴（自動入力・畳む） 3 参考資料（任意・畳む）
+// 4 オプション（畳む）. The role name is the heading; 手動/自動 is a small
+// supplement on the right. Manual input reads as the main path: the
+// 人物設定 text starts visible, and URL fields live folded away in 参考資料.
+// Folding only hides the fields — values live in form state, so collapsing
+// never loses input or affects saving.
+
 function ProfileFormFields({
   form,
   setForm,
   showOptional,
   onToggleOptional,
-  elementsCollapsed = false,
   hasImage = false,
+  backgroundRegenNote = false,
+  appearanceSlot,
+  categorySlot,
+  optionsSlot,
+  imageUrl,
+  onImageUrlChange,
+  editImageUrlInput,
+  uploadSelected = false,
+  imageTab,
+  onImageTabChange,
+  elementsNote,
+  elementsChanged = false,
+  elementsChangedNote,
+  elementsSlot,
+  afterCharacterSlot,
 }: {
   form: FormState;
   setForm: (f: FormState) => void;
   showOptional?: boolean;
   onToggleOptional?: () => void;
-  // CR-05: when an image (upload/URL) is the base, elements are a closed
-  // option by default because the image takes priority. When the base is
-  // element-spec (no image), elements stay normally visible.
-  elementsCollapsed?: boolean;
   hasImage?: boolean;
+  // CR-32: edit form only — under the 人物設定 text field, note that
+  // a changed text is re-created into the auto-input fields by the
+  // 「自動生成」 button (saving alone does not regenerate).
+  backgroundRegenNote?: boolean;
+  // Caller-owned blocks placed inside the sections: the image base UI
+  // （見た目, section 1), the category picker (section 1), and extra
+  // option items such as the chara-chat sync toggle (section 4).
+  appearanceSlot?: ReactNode;
+  categorySlot?: ReactNode;
+  optionsSlot?: ReactNode;
+  // 画像URL指定は参考資料セクションに置く（作成画面のみが渡す。編集画面
+  // では画像の追加・差し替えは詳細画面側の既存UIが担うため渡さない）。
+  // 相互排他: 画像URL入力中はアップロード／見た目の指定の両タブと入力を
+  // 非活性にし、アップロード選択中または見た目の指定入力中は画像URL欄を
+  // 非活性にする。排他判定はタブの選択ではなく実際に値があるかで行う。
+  imageUrl?: string;
+  onImageUrlChange?: (v: string) => void;
+  // 編集画面の「画像を追加（URL）」欄の入力値（詳細画面側の既存UIが担う
+  // ため、参考資料セクションには欄を出さない）。編集画面ではアップロード
+  // 追加は常に許可し、見た目の指定とURL追加だけを競合させない: URL入力中は
+  // 見た目の指定の入力を非活性にする（タブ自体は切り替えられる）。逆向き
+  // （見た目の指定入力中はURL追加を非活性）は詳細画面側で判定する。
+  editImageUrlInput?: string;
+  uploadSelected?: boolean;
+  // 画像指定は「アップロード」「見た目の指定」のタブで選ぶ。作成画面は
+  // 保存時の画像モードと連動させるため controlled で渡し、編集画面は
+  // 未設定（内部状態）。初期選択は、見た目の指定に値があり画像が無い場合
+  // のみ「見た目の指定」、それ以外は「アップロード」。タブを切り替えても
+  // 入力済みの値（選択ファイル・要素入力）は保持される。
+  imageTab?: "upload" | "elements";
+  onImageTabChange?: (tab: "upload" | "elements") => void;
+  // 見た目の指定タブの補足（作成画面のみ）。
+  elementsNote?: string;
+  // 見た目の指定が保存済みの内容と違う／代表画像とずれているとき、
+  // 見た目の指定の直上に「保存／切替申請では画像は変わらない」警告を
+  // 出す（未保存表示とは別枠）。文言は呼び出し側が渡す。
+  elementsChanged?: boolean;
+  elementsChangedNote?: string;
+  // 「画像を生成」パネル（見た目の指定の直下）。生成のトリガーはこの
+  // ボタンだけなので、作成・編集とも見た目の指定付近に置く。
+  elementsSlot?: ReactNode;
+  // キャラクター設定セクションの直下（口調・特徴の直前）に置く
+  // ブロック。作成・編集両画面の「自動生成」パネル用。
+  afterCharacterSlot?: ReactNode;
 }) {
   const [internalShowOptional, setInternalShowOptional] = useState(false);
-  const [bgTextOpen, setBgTextOpen] = useState(false);
-  const [elementsOpen, setElementsOpen] = useState(false);
+  const [characterOpen, setCharacterOpen] = useState(true);
+  const [toneOpen, setToneOpen] = useState(false);
+  const [refsOpen, setRefsOpen] = useState(false);
   const effectiveShowOptional = showOptional !== undefined ? showOptional : internalShowOptional;
   const toggleOptional = onToggleOptional ?? (() => setInternalShowOptional(!internalShowOptional));
   const set = (patch: Partial<FormState>) => setForm({ ...form, ...patch });
   const inputCls = "w-full rounded-lg px-3 py-2 text-sm";
   const inputStyle = { background: "var(--surface)", border: "1px solid var(--border)" };
-  // CR-05 conditional display (display-only; form state is never cleared).
-  const hasBgLinks = form.bgLinks.some((l) => l.trim().length > 0);
-  const bgTextFilled = form.bgText.trim().length > 0;
-  const filledElementCount = ELEMENT_DEFS.filter(
-    ({ key }) => key !== "背景" && (form.elements[key] ?? "").trim().length > 0,
-  ).length;
+  const filledElementCount = filledElementCountOf(form.elements);
   const elementsFilled = filledElementCount > 0;
-  const showElementsNormal = !elementsCollapsed;
+  const [internalImageTab, setInternalImageTab] = useState<"upload" | "elements">(
+    elementsFilled && !hasImage ? "elements" : "upload",
+  );
+  const activeImageTab = imageTab ?? internalImageTab;
+  const selectImageTab = (tab: "upload" | "elements") => {
+    setInternalImageTab(tab);
+    onImageTabChange?.(tab);
+  };
+  const imageUrlSpecified = (imageUrl ?? "").trim().length > 0;
+  const editImageUrlSpecified = (editImageUrlInput ?? "").trim().length > 0;
+  // 編集画面で見た目の指定とURL入力の両方に値がある状態（未保存の要素クリア後に
+  // アップロードして保存済み要素が戻る等）では、どちらも消せなくならない
+  // よう見た目の指定は活性のままにする。URL追加ボタン側は詳細画面で止める。
+  const editElementsDisabled = editImageUrlSpecified && !elementsFilled;
+  const elementsDisabled = imageUrlSpecified || editElementsDisabled;
+  // Edit screen: image add/replace lives in the detail screen's own
+  // 「アバター画像」 block (upload always allowed), so there is no upload
+  // tab here — only the elements editor is shown.
+  const isEditAppearance = editImageUrlInput !== undefined;
+  const imageUrlDisabled = uploadSelected || elementsFilled;
+  const elementsDescription = imageUrlSpecified
+    ? "画像URLを指定しているため使えません。"
+    : editElementsDisabled
+      ? "URLで画像を追加しようとしているため使えません。どちらか一方だけ使えます。"
+      : (elementsNote ??
+        "下の「画像を生成」で、この指定から新しい画像を作れます。保存だけでは画像は変わりません。");
+  const refCount =
+    form.bgLinks.filter((l) => l.trim()).length +
+    form.bgVideoUrls.filter((l) => l.trim()).length +
+    (imageUrlSpecified ? 1 : 0);
   return (
     <div className="space-y-6">
-      {/* 必須セクション */}
-      <div className="rounded-xl p-3" style={{ border: "2px solid var(--teal)", background: "var(--surface)" }}>
-        <p className="text-xs font-bold" style={{ color: "var(--teal)" }}>必須項目（これだけで保存できます）</p>
-        <fieldset className="mt-3 space-y-3">
-          <legend className="font-display text-base font-bold">基本</legend>
-          <div>
-            <label htmlFor="f-name" className="text-sm font-semibold">名前（必須）</label>
-            <input id="f-name" className={inputCls} style={inputStyle} value={form.name} maxLength={100} onChange={(e) => set({ name: e.target.value })} />
-          </div>
-          <div>
-            <label htmlFor="f-summary" className="text-sm font-semibold">一覧に出す1行要約</label>
-            <input id="f-summary" className={inputCls} style={inputStyle} value={form.summary} maxLength={300} placeholder="例: 世紀の天才科学者。IQ300。" onChange={(e) => set({ summary: e.target.value })} />
-          </div>
-        </fieldset>
-        <fieldset className="mt-5 space-y-3">
-          <legend className="font-display text-base font-bold">バックグラウンド（必須セクション）</legend>
-          <p className="text-xs" style={{ color: "var(--dim)" }}>キャラクター背景は手入力か、参考URLを渡すのが基本です。参考URLは下に貼るだけで要約を自動で依頼します。</p>
-          {!hasBgLinks ? (
-            <div>
-              <label htmlFor="f-bg" className="text-sm font-semibold">人物設定（手入力）</label>
-              <textarea id="f-bg" className={inputCls} style={inputStyle} rows={5} value={form.bgText} onChange={(e) => set({ bgText: e.target.value })} />
-            </div>
-          ) : (
-            <div className="rounded-lg p-3" style={{ border: "1px dashed var(--border)", background: "var(--surface-alt)" }}>
-              <p className="text-xs font-semibold" style={{ color: "var(--teal)" }}>リンク先の要約が優先されます</p>
-              <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>参考リンクがあるため、背景の手書きテキストは任意（オプション）です。開けば従来通り入力できます。</p>
-              <button type="button" aria-label={bgTextOpen ? "背景テキストを隠す" : "背景テキストを表示"} aria-expanded={bgTextOpen} className="mt-2 inline-flex min-h-9 items-center gap-2 rounded-lg px-3 py-1.5 text-sm font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98]" style={{ border: "1.5px solid var(--border)", background: "var(--surface)", color: "var(--text)" }} onClick={() => setBgTextOpen(!bgTextOpen)}>
-                {bgTextOpen ? "背景テキスト（手入力・任意）を隠す ▲" : "背景テキスト（手入力・任意）を表示 ▼"}
-                {bgTextFilled && <span className="rounded-full px-2 py-0.5 text-xs font-bold text-white" style={{ background: "var(--teal)" }}>入力済み</span>}
-              </button>
-              {bgTextOpen && (
-                <div className="mt-2">
-                  <label htmlFor="f-bg" className="text-sm font-semibold">人物設定（手入力・任意）</label>
-                  <textarea id="f-bg" className={inputCls} style={inputStyle} rows={5} value={form.bgText} onChange={(e) => set({ bgText: e.target.value })} />
-                </div>
-              )}
-            </div>
+      {/* 1. キャラクター設定（手動入力・デフォルトで展開、畳める） */}
+      <section
+        aria-label="キャラクター設定"
+        className="rounded-xl p-3"
+        style={{ border: "2px solid var(--teal)", background: "var(--surface)" }}
+      >
+        <button
+          type="button"
+          aria-label={characterOpen ? "キャラクター設定を隠す" : "キャラクター設定を表示"}
+          aria-expanded={characterOpen}
+          className="flex w-full flex-wrap items-center gap-x-2 gap-y-1 text-left"
+          onClick={() => setCharacterOpen(!characterOpen)}
+        >
+          <span className="font-display text-lg font-bold">キャラクター設定</span>
+          <span className="text-xs font-semibold" style={{ color: "var(--dim)" }}>手で入力</span>
+          <span aria-hidden="true" className="ml-auto text-sm" style={{ color: "var(--dim)" }}>
+            {characterOpen ? "▲" : "▼"}
+          </span>
+        </button>
+        {characterOpen && (
+        <div className="mt-3 space-y-4">
+        <div>
+          <label htmlFor="f-name" className="text-sm font-semibold">名前（必須）</label>
+          <input id="f-name" className={inputCls} style={inputStyle} value={form.name} maxLength={100} onChange={(e) => set({ name: e.target.value })} />
+        </div>
+        <div>
+          <label htmlFor="f-summary" className="text-sm font-semibold">一覧に出す短い説明</label>
+          <input id="f-summary" className={inputCls} style={inputStyle} value={form.summary} maxLength={300} placeholder="例: 明るく世話好きな鍛冶屋の娘" onChange={(e) => set({ summary: e.target.value })} />
+        </div>
+        <div>
+          <label htmlFor="f-bg" className="text-sm font-semibold">人物設定</label>
+          <textarea id="f-bg" className={inputCls} style={inputStyle} rows={5} value={form.bgText} placeholder="性格・経歴・話し方など、キャラクターの設定を書いてください" onChange={(e) => set({ bgText: e.target.value })} />
+          {backgroundRegenNote && (
+            <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>人物設定を変えたら、「自動生成」で口調・挨拶文・フレーバーを作り直せます（保存だけでは作り直されません）。</p>
           )}
-          <div>
-            <span className="text-sm font-semibold">参考リンク（複数可）★最短経路の中心</span>
-            {form.bgLinks.length === 0 && (
-              <div className="mt-2 flex gap-2">
-                <input aria-label="参考リンク 1" className={inputCls} style={inputStyle} value="" placeholder="https://…（キャラクター背景の参考URL）" onChange={(e) => set({ bgLinks: [e.target.value] })} />
-              </div>
-            )}
-            {form.bgLinks.map((link, i) => (
-              <div key={i} className="mt-2 flex gap-2">
-                <input aria-label={`参考リンク ${i + 1}`} className={inputCls} style={inputStyle} value={link} placeholder="https://…" onChange={(e) => { const next = [...form.bgLinks]; next[i] = e.target.value; set({ bgLinks: next }); }} />
-                <button type="button" aria-label={`参考リンク ${i + 1} を削除`} className="shrink-0 rounded-lg px-3 text-sm font-semibold shadow-sm transition hover:opacity-90 active:scale-[0.98]" style={{ border: "1.5px solid var(--border)", background: "var(--surface-alt)" }} onClick={() => set({ bgLinks: form.bgLinks.filter((_, j) => j !== i) })}>削除</button>
-              </div>
+        </div>
+        <div>
+          <label htmlFor="f-user-relationship" className="text-sm font-semibold">私との関係（任意）</label>
+          <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>このキャラクターから見た、あなたとの関係です。空欄なら人物設定から決まります。</p>
+          <div className="mt-1.5 flex flex-wrap gap-1.5">
+            {USER_RELATIONSHIP_PRESETS.map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                aria-label={`私との関係を「${preset}」にする`}
+                aria-pressed={form.userRelationship.trim() === preset}
+                className="rounded-full px-2.5 py-1 text-xs font-semibold shadow-sm transition hover:opacity-90 active:scale-[0.98]"
+                style={{
+                  border: "1.5px solid var(--border)",
+                  background: form.userRelationship.trim() === preset ? "var(--accent)" : "var(--surface)",
+                  color: form.userRelationship.trim() === preset ? "var(--accent-ink)" : "var(--text)",
+                }}
+                onClick={() => set({ userRelationship: preset })}
+              >
+                {preset}
+              </button>
             ))}
-            <button type="button" aria-label="参考リンクを追加" className="mt-2 rounded-lg px-3 py-1.5 text-sm font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98]" style={{ border: "1.5px solid var(--border)", background: "var(--surface-alt)" }} onClick={() => set({ bgLinks: [...form.bgLinks, ""] })}>＋ リンクを追加</button>
-            <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>読み取りは二段階が標準です（全プロファイル共通）：まず通常のテキスト取得で読み、読めなかったURLは実ブラウザで開いて再取得します。両方で読めなかった場合だけ「読み取り不可」として記録されます。</p>
           </div>
+          <textarea id="f-user-relationship" className={`${inputCls} mt-1.5`} style={inputStyle} rows={3} value={form.userRelationship} maxLength={2000} placeholder="例: 幼なじみで、対等に接する関係" onChange={(e) => set({ userRelationship: e.target.value })} />
+        </div>
+        <div>
+          <label htmlFor="f-portrayal-focus" className="text-sm font-semibold">演じる姿・状況（任意）</label>
+          <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>指定すると、その姿・状況に合う設定を中心に作ります。合う設定がなければ全体から作ります。</p>
+          <textarea id="f-portrayal-focus" className={`${inputCls} mt-1.5`} style={inputStyle} rows={2} value={form.portrayalFocus} maxLength={2000} placeholder="例: 中学生の時のみ／闇落ちした状態／もしも〜だったら、など" onChange={(e) => set({ portrayalFocus: e.target.value })} />
+        </div>
+        {categorySlot}
+        <div className="space-y-3">
+          <p className="font-display text-base font-bold">見た目</p>
+          {!isEditAppearance && (
           <div>
-            <span className="text-sm font-semibold">参考動画URL（複数可）</span>
-            <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>文字起こし（字幕）を取得できる動画サイトのURLを指定してください（推奨：YouTube）。YouTubeの再生リストURLも指定できます。その場合は、リスト内の各動画の文字起こしを取得します。動画の台詞は口調の参考にします。参考リンクとは別扱いです（動画を通常のWebページとして読むことはしません）。保存すると、まだ処理していない動画について文字起こしの取得を自動で依頼します。</p>
-            {form.bgVideoUrls.length === 0 && (
-              <div className="mt-2 flex gap-2">
-                <input aria-label="参考動画URL 1" className={inputCls} style={inputStyle} value="" placeholder="https://…（YouTubeの動画URL／再生リストURL）" onChange={(e) => set({ bgVideoUrls: [e.target.value] })} />
-              </div>
-            )}
-            {form.bgVideoUrls.map((link, i) => (
-              <div key={i} className="mt-2">
-                <div className="flex gap-2">
-                  <input aria-label={`参考動画URL ${i + 1}`} className={inputCls} style={inputStyle} value={link} placeholder="https://…" onChange={(e) => { const next = [...form.bgVideoUrls]; next[i] = e.target.value; set({ bgVideoUrls: next }); }} />
-                  <button type="button" aria-label={`参考動画URL ${i + 1} を削除`} className="shrink-0 rounded-lg px-3 text-sm font-semibold shadow-sm transition hover:opacity-90 active:scale-[0.98]" style={{ border: "1.5px solid var(--border)", background: "var(--surface-alt)" }} onClick={() => set({ bgVideoUrls: form.bgVideoUrls.filter((_, j) => j !== i) })}>削除</button>
-                </div>
-                {isYouTubePlaylistUrl(link) && (
-                  <p className="mt-1 text-xs font-semibold" style={{ color: "var(--teal)" }}>YouTubeの再生リストとして認識しました（リスト内の各動画の文字起こしを取得します）</p>
-                )}
-              </div>
-            ))}
-            <button type="button" aria-label="参考動画URLを追加" className="mt-2 rounded-lg px-3 py-1.5 text-sm font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98]" style={{ border: "1.5px solid var(--border)", background: "var(--surface-alt)" }} onClick={() => set({ bgVideoUrls: [...form.bgVideoUrls, ""] })}>＋ 動画URLを追加</button>
-          </div>
-          <div>
-            <label htmlFor="f-linksum" className="text-sm font-semibold">参考リンクの要約（自動生成されたものがここに入ります）</label>
-            <textarea id="f-linksum" className={inputCls} style={inputStyle} rows={3} value={form.linkSummary} placeholder="未設定（リンク先を読めなかった場合は「読み取り不可」と記録されます）" onChange={(e) => set({ linkSummary: e.target.value })} />
-          </div>
-          <div>
-            <label htmlFor="f-user-relationship" className="text-sm font-semibold">私の扱い（任意）</label>
-            <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>このキャラクターから見て、あなたがどういう存在かの指定です。明記した場合は、挨拶文の生成や実際の会話での接し方（主従・対等などの距離感や態度）がそれに倣います。未指定の場合は、背景や呼び方から自然に推定される扱いのままになります。</p>
-            <div className="mt-1.5 flex flex-wrap gap-1.5">
-              {USER_RELATIONSHIP_PRESETS.map((preset) => (
+            <div role="tablist" aria-label="画像の決め方" className="flex gap-1 rounded-lg p-1" style={{ background: "var(--surface-alt)", border: "1px solid var(--border)" }}>
+              {(
+                [
+                  { tab: "upload" as const, label: "アップロード", badge: uploadSelected ? "選択済み" : null },
+                  { tab: "elements" as const, label: "見た目の指定", badge: elementsFilled ? `入力済み（${filledElementCount}項目）` : null },
+                ]
+              ).map(({ tab, label, badge }) => (
                 <button
-                  key={preset}
+                  key={tab}
                   type="button"
-                  aria-label={`私の扱いを「${preset}」にする`}
-                  aria-pressed={form.userRelationship.trim() === preset}
-                  className="rounded-full px-2.5 py-1 text-xs font-semibold shadow-sm transition hover:opacity-90 active:scale-[0.98]"
+                  role="tab"
+                  aria-label={label}
+                  aria-selected={activeImageTab === tab}
+                  disabled={imageUrlSpecified}
+                  className="flex min-h-9 flex-1 flex-wrap items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-bold transition disabled:cursor-not-allowed disabled:opacity-50"
                   style={{
-                    border: "1.5px solid var(--border)",
-                    background: form.userRelationship.trim() === preset ? "var(--accent)" : "var(--surface)",
-                    color: form.userRelationship.trim() === preset ? "var(--accent-ink)" : "var(--text)",
+                    background: activeImageTab === tab ? "var(--accent)" : "transparent",
+                    color: activeImageTab === tab ? "var(--accent-ink)" : "var(--text)",
                   }}
-                  onClick={() => set({ userRelationship: preset })}
+                  onClick={() => selectImageTab(tab)}
                 >
-                  {preset}
+                  {label}
+                  {badge && (
+                    <span className="rounded-full px-2 py-0.5 text-xs font-bold text-white" style={{ background: "var(--teal)" }}>
+                      {badge}
+                    </span>
+                  )}
                 </button>
               ))}
             </div>
-            <textarea id="f-user-relationship" className={`${inputCls} mt-1.5`} style={inputStyle} rows={3} value={form.userRelationship} maxLength={2000} placeholder="例: 主人に当たる存在で、丁重にお仕えする関係。／ 関わりが深い者の友人で、体を借りている設定のため、友人として対等に接する。など、複雑な設定は文章で書けます" onChange={(e) => set({ userRelationship: e.target.value })} />
-          </div>
-          <div>
-            <label htmlFor="f-portrayal-focus" className="text-sm font-semibold">演じる姿・状況（任意）</label>
-            <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>指定すると、その姿・状況に当たる資料を中心にプロファイルを作ります。空欄の場合は通常どおり全体から作ります。切り替えや試し会話でも、その姿・状況で応答する前提として渡されます。資料に該当する部分が無い場合は、指定を無視して全体から通常どおり作り、プロファイルに「状況指定失敗」と理由が表示されます（資料を追加・変更して当たる資料が見つかれば、指定は自動で再び有効になります）。</p>
-            <textarea id="f-portrayal-focus" className={`${inputCls} mt-1.5`} style={inputStyle} rows={2} value={form.portrayalFocus} maxLength={2000} placeholder="例: 中学生の時のみ／闇落ちした状態／もしも〜だったら（if設定）など、寄せたい姿・状況を書けます" onChange={(e) => set({ portrayalFocus: e.target.value })} />
-          </div>
-        </fieldset>
-        {showElementsNormal ? (
-          <fieldset className="mt-5 space-y-3">
-            <legend className="font-display text-base font-bold">見た目の要素指定</legend>
-            <p className="text-xs" style={{ color: "var(--dim)" }}>画像がない場合は、この要素指定がアバターの見た目の基準になります。</p>
-            <ElementsEditor elements={form.elements} onChange={(elements) => set({ elements })} />
-          </fieldset>
-        ) : (
-          <div className="mt-5 rounded-lg p-3" style={{ border: "1px dashed var(--border)", background: "var(--surface-alt)" }}>
-            <p className="text-xs font-semibold" style={{ color: "var(--teal)" }}>{hasImage ? "画像が優先されます。要素は補助情報です" : "要素指定は任意（オプション）です"}</p>
-            <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>{hasImage ? "画像（アップロード／URL）で見た目を渡しているため、要素指定は既定で閉じています。入力しても画像側が優先されますが、補助情報として保存されます。" : "要素指定は既定で閉じたオプションです。開けば従来通り入力できます。"}</p>
-            <button type="button" aria-label={elementsOpen ? "要素指定を隠す" : "要素指定を表示"} aria-expanded={elementsOpen} className="mt-2 inline-flex min-h-9 items-center gap-2 rounded-lg px-3 py-1.5 text-sm font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98]" style={{ border: "1.5px solid var(--border)", background: "var(--surface)", color: "var(--text)" }} onClick={() => setElementsOpen(!elementsOpen)}>
-              {elementsOpen ? "要素指定（補助情報・任意）を隠す ▲" : "要素指定（補助情報・任意）を表示 ▼"}
-              {elementsFilled && <span className="rounded-full px-2 py-0.5 text-xs font-bold text-white" style={{ background: "var(--teal)" }}>入力済み（{filledElementCount}項目）</span>}
-            </button>
-            {elementsOpen && (
-              <fieldset className="mt-3 space-y-3">
-                <legend className="font-display text-base font-bold">見た目の要素指定（補助情報）</legend>
-                <ElementsEditor elements={form.elements} onChange={(elements) => set({ elements })} />
-              </fieldset>
+            {imageUrlSpecified && (
+              <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
+                画像URLを指定しているため使えません。
+              </p>
             )}
           </div>
+          )}
+          {!isEditAppearance && activeImageTab === "upload" ? (
+            appearanceSlot ?? (
+              <p className="text-sm" style={{ color: "var(--dim)" }}>
+                画像の追加・差し替えは、上の「アバター画像」から行えます。
+              </p>
+            )
+          ) : (
+            <fieldset className="space-y-3">
+              <legend className="text-sm font-semibold">見た目の指定</legend>
+              <p className="text-xs" style={{ color: "var(--dim)" }}>
+                {elementsDescription}
+              </p>
+              {elementsChanged && <ElementsChangedNote text={elementsChangedNote} />}
+              <ElementsEditor elements={form.elements} disabled={elementsDisabled} onChange={(elements) => set({ elements })} />
+              {elementsSlot}
+            </fieldset>
+          )}
+          <fieldset className="space-y-3">
+            <legend className="text-sm font-semibold">カードの色</legend>
+            <p className="text-xs" style={{ color: "var(--dim)" }}>
+              代表画像や見た目の指定から自動で決まります。手で変えた色は上書きされません。
+            </p>
+            <div className="flex flex-wrap items-center gap-3">
+              <span
+                aria-hidden="true"
+                className="h-11 w-11 shrink-0 rounded-lg shadow-sm"
+                style={{
+                  background: isValidThemeColor(form.themeColor)
+                    ? form.themeColor
+                    : DEFAULT_THEME_COLOR,
+                  border: "1.5px solid var(--border)",
+                }}
+              />
+              <div>
+                <label htmlFor="f-theme-color" className="text-sm font-semibold">
+                  カードの色を選ぶ
+                </label>
+                <div className="mt-1 flex items-center gap-2">
+                  <input
+                    id="f-theme-color"
+                    type="color"
+                    aria-label="カードの色を選ぶ"
+                    className="h-10 w-14 shrink-0 cursor-pointer rounded-lg"
+                    style={{ border: "1.5px solid var(--border)", background: "var(--surface)" }}
+                    value={
+                      isValidThemeColor(form.themeColor)
+                        ? form.themeColor.toLowerCase()
+                        : DEFAULT_THEME_COLOR
+                    }
+                    onChange={(e) =>
+                      set({ themeColor: e.target.value, themeColorSource: "manual" })
+                    }
+                  />
+                  <input
+                    aria-label="カードの色（カラーコード）"
+                    className="w-24 rounded-lg px-2 py-1.5 text-sm"
+                    style={inputStyle}
+                    value={form.themeColor}
+                    maxLength={7}
+                    placeholder="#64748b"
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      set({
+                        themeColor: v,
+                        themeColorSource: isValidThemeColor(v.trim())
+                          ? "manual"
+                          : form.themeColorSource,
+                      });
+                    }}
+                  />
+                  <ThemeSourceBadge source={form.themeColorSource} />
+                </div>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                aria-label="カードの色を自動に戻す"
+                className="rounded-lg px-3 py-1.5 text-sm font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98]"
+                style={{ border: "1.5px solid var(--border)", background: "var(--surface-alt)" }}
+                onClick={() => {
+                  const derived = deriveThemeColorFromElements(form.elements);
+                  set({
+                    themeColor: derived ?? DEFAULT_THEME_COLOR,
+                    themeColorSource: derived ? "auto" : "default",
+                  });
+                }}
+              >
+                自動に戻す（見た目の指定から）
+              </button>
+              <span className="text-xs" style={{ color: "var(--dim)" }}>
+                画像を変えると自動で変わります（手で指定した場合は除く）。
+              </span>
+            </div>
+          </fieldset>
+        </div>
+        </div>
         )}
-      </div>
+      </section>
 
-      {/* CR-08: フレーバー設定（キャラクターらしさ） */}
-      <div className="rounded-xl p-3" style={{ border: "2px solid var(--gold)", background: "var(--surface)" }}>
+      {afterCharacterSlot}
+
+      {/* 2. 口調・特徴（自動入力・デフォルトで畳む） */}
+      <section
+        aria-label="口調・特徴"
+        className="space-y-3 rounded-xl p-3"
+        style={{ border: "2px solid var(--gold)", background: "var(--surface)" }}
+      >
+        <button
+          type="button"
+          aria-label={toneOpen ? "口調・特徴を隠す" : "口調・特徴を表示"}
+          aria-expanded={toneOpen}
+          className="flex w-full flex-wrap items-center gap-x-2 gap-y-1 text-left"
+          onClick={() => setToneOpen(!toneOpen)}
+        >
+          <span className="font-display text-lg font-bold">口調・特徴</span>
+          <span
+            className="rounded-full px-2 py-0.5 text-xs font-bold"
+            style={{
+              background: "color-mix(in srgb, var(--gold) 22%, var(--surface))",
+              color: "var(--text)",
+              border: "1px solid var(--gold)",
+            }}
+          >
+            自動生成・手直し可
+          </span>
+          <span aria-hidden="true" className="ml-auto text-sm" style={{ color: "var(--dim)" }}>
+            {toneOpen ? "▲" : "▼"}
+          </span>
+        </button>
+        <p
+          className="rounded-lg px-3 py-2 text-sm font-bold"
+          style={{
+            background: "color-mix(in srgb, var(--gold) 16%, var(--surface))",
+            border: "1.5px solid var(--gold)",
+            color: "var(--text)",
+          }}
+        >
+          人物設定から「自動生成」で作れます（プレビュー表示、保存で採用）。手で直すこともできます。
+          <span className="font-semibold">手で直した項目は上書きされません。</span>
+        </p>
+        {toneOpen && (
+        <div className="space-y-4">
         <fieldset className="space-y-3">
-          <legend className="font-display text-base font-bold">フレーバー設定（キャラクターらしさ）</legend>
+          <legend className="font-display text-base font-bold">口調</legend>
+          {(
+            [
+              { id: "f-first-person", label: "一人称（自分の呼び方）", field: "speechFirstPerson" as const, sourceKey: "first_person" as const, value: form.speechFirstPerson, placeholder: "例: わたし / 僕 / 私", maxLength: 500 },
+              { id: "f-second-person", label: "二人称（相手の呼び方）", field: "speechSecondPerson" as const, sourceKey: "second_person" as const, value: form.speechSecondPerson, placeholder: "例: あなた / 君", maxLength: 500 },
+              { id: "f-call", label: "私の呼び方", field: "callUserAs" as const, sourceKey: "call_user_as" as const, value: form.callUserAs, placeholder: "空欄ならデフォルトの呼び方", maxLength: 500 },
+              { id: "f-catchphrase", label: "口癖", field: "speechCatchphrase" as const, sourceKey: "catchphrase" as const, value: form.speechCatchphrase, placeholder: "例: 〜なのです", maxLength: 1000 },
+            ]
+          ).map((row) => (
+            <div key={row.id}>
+              <div className="flex items-center gap-2">
+                <label htmlFor={row.id} className="text-sm font-semibold">{row.label}</label>
+                <SpeechSourceBadge source={form.speechSources[row.sourceKey] ?? (row.value.trim() ? "manual" : null)} hasValue={!!row.value.trim()} />
+              </div>
+              <input
+                id={row.id}
+                className={inputCls}
+                style={inputStyle}
+                value={row.value}
+                maxLength={row.maxLength}
+                placeholder={row.placeholder}
+                onChange={(e) =>
+                  set({
+                    [row.field]: e.target.value,
+                    speechSources: {
+                      ...form.speechSources,
+                      [row.sourceKey]: e.target.value.trim() ? "manual" : null,
+                    },
+                  } as Partial<FormState>)
+                }
+              />
+            </div>
+          ))}
+          <div>
+            <div className="flex items-center gap-2">
+              <label htmlFor="f-speech-memo" className="text-sm font-semibold">語尾・口調メモ</label>
+              <SpeechSourceBadge source={form.speechSources.memo ?? (form.speechMemo.trim() ? "manual" : null)} hasValue={!!form.speechMemo.trim()} />
+            </div>
+            <textarea id="f-speech-memo" className={inputCls} style={inputStyle} rows={2} value={form.speechMemo} maxLength={2000} placeholder="例: 語尾は〜だよ。明るく短く話す" onChange={(e) => set({ speechMemo: e.target.value, speechSources: { ...form.speechSources, memo: e.target.value.trim() ? "manual" : null } })} />
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <label htmlFor="f-speech" className="text-sm font-semibold">話し方の説明（任意）</label>
+              <SpeechSourceBadge source={form.speechSources.style ?? (form.speechStyle.trim() ? "manual" : null)} hasValue={!!form.speechStyle.trim()} />
+            </div>
+            <textarea id="f-speech" className={inputCls} style={inputStyle} rows={3} value={form.speechStyle} placeholder="口調全体の説明。空欄なら未設定" onChange={(e) => set({ speechStyle: e.target.value, speechSources: { ...form.speechSources, style: e.target.value.trim() ? "manual" : null } })} />
+          </div>
+          <div>
+            <label htmlFor="f-freenote" className="text-sm font-semibold">追加の指示</label>
+            <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>応答のたびに効く指示です。挨拶文や口調の自動生成にも使われます。</p>
+            <input id="f-freenote" className={inputCls} style={inputStyle} value={form.tuning.free_note} maxLength={1000} placeholder="例: 敬語は使わず「〜だ」という言い方で" onChange={(e) => set({ tuning: { ...form.tuning, free_note: e.target.value } })} />
+          </div>
+        </fieldset>
+        <div>
+          <label htmlFor="f-linksum" className="text-sm font-semibold">参考資料の要約</label>
+          <textarea id="f-linksum" className={inputCls} style={inputStyle} rows={3} value={form.linkSummary} placeholder="参考資料がある場合、「自動生成」で作れます" onChange={(e) => set({ linkSummary: e.target.value })} />
+          <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>参考資料URLを変えたら、「自動生成」で作り直せます（保存だけでは作り直されません）。</p>
+        </div>
+        <fieldset className="space-y-3">
+          <legend className="font-display text-base font-bold">フレーバー（キャラクターらしさ）</legend>
           <p className="text-xs" style={{ color: "var(--dim)" }}>
-            そのキャラクターらしい振る舞い（褒める・自慢する・高笑いなど）を、どれくらい・どんな形で応答に出すかの設定です。項目は背景リンクの要約や挨拶文の生成で自動で入ります（自動生成）。あなたが追加・編集した項目は「手動指定」になり、再生成でも上書きされません。切り替え・即時反映の際は、この量と有効な項目がチャット側へ渡ります。各項目の「例文を自動作成」をオンにすると、例文が未入力の間は保存のたびにチャット側が例文を考えて書き足します（自動作成待ちと表示されます）。頻度は全体のバーが一括（既定）で、各項目ごとに個別の頻度も設定できます。項目の頻度が未設定の場合は全体に従い、設定した項目だけその値が優先されます。
+            そのキャラクターらしい振る舞いの設定です。
           </p>
           <div>
             <label className="flex items-center justify-between text-sm font-semibold">
-              <span>フレーバーの量（一括・既定）</span>
+              <span>フレーバーが出る頻度（全体）</span>
               <span aria-hidden="true">
                 {"●".repeat(form.flavorLevel)}
                 {"○".repeat(5 - form.flavorLevel)} {form.flavorLevel}/5
@@ -1861,12 +3333,12 @@ function ProfileFormFields({
               max={5}
               step={1}
               value={form.flavorLevel}
-              aria-label="フレーバーの量（一括・既定）（0から5）"
+              aria-label="フレーバーが出る頻度（全体）（0から5）"
               className="w-full"
               onChange={(e) => set({ flavorLevel: Number(e.target.value) })}
             />
             <p className="text-sm font-semibold" style={{ color: "var(--gold)" }}>
-              現在（一括・既定）: {form.flavorLevel} — {FLAVOR_LEVEL_DESCRIPTIONS[form.flavorLevel] ?? ""}
+              全体: {form.flavorLevel} — {FLAVOR_LEVEL_DESCRIPTIONS[form.flavorLevel] ?? ""}
             </p>
             <div className="flex justify-between text-xs" style={{ color: "var(--dim)" }}>
               <span>0: 出さない</span>
@@ -1874,13 +3346,13 @@ function ProfileFormFields({
               <span>5: 頻繁に</span>
             </div>
             <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
-              このバーは「全体に従う」にしている項目の頻度です。項目ごとに個別設定した場合は、その項目だけ個別の値が優先されます。
+              「全体に従う」項目の頻度です。個別に設定した項目は、その値が優先されます。
             </p>
             {form.flavorTraits.filter((t) => t.label.trim()).length > 0 && (
               <div className="mt-2 flex flex-wrap gap-2">
                 <button
                   type="button"
-                  aria-label="全項目へ一括で現在の全体の値を写す"
+                  aria-label="全項目を全体の値にそろえる"
                   className="rounded-lg px-3 py-1.5 text-xs font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98]"
                   style={{ border: "1.5px solid var(--border)", background: "var(--surface-alt)" }}
                   onClick={() =>
@@ -1893,7 +3365,7 @@ function ProfileFormFields({
                     })
                   }
                 >
-                  全項目へ一括で値を写す（{form.flavorLevel}/5 を全項目の個別頻度にする）
+                  全項目を全体の値にそろえる（{form.flavorLevel}/5）
                 </button>
                 <button
                   type="button"
@@ -1920,210 +3392,137 @@ function ProfileFormFields({
             globalLevel={form.flavorLevel}
           />
         </fieldset>
-      </div>
+        </div>
+        )}
+      </section>
 
-      {/* CR-10: テーマカラー */}
-      <div
+      {/* 3. 参考資料（任意・畳む） */}
+      <section
+        aria-label="参考資料"
         className="rounded-xl p-3"
-        style={{
-          border: `2px solid ${isValidThemeColor(form.themeColor) ? form.themeColor : DEFAULT_THEME_COLOR}`,
-          background: "var(--surface)",
-        }}
+        style={{ border: "1px solid var(--border)", background: "var(--surface)" }}
       >
-        <fieldset className="space-y-3">
-          <legend className="font-display text-base font-bold">テーマカラー</legend>
-          <p className="text-xs" style={{ color: "var(--dim)" }}>
-            一覧・フォーカスのカードを彩る色です。プロファイル作成時は、代表画像があればその主要色から、無ければ見た目の要素（メインカラー・服装など）から自動で取得します。取得できない場合は既定色になります。ここで色を変えると「手動指定」になり、画像を差し替えても自動で上書きされません。
-          </p>
-          <div className="flex flex-wrap items-center gap-3">
-            <span
-              aria-hidden="true"
-              className="h-11 w-11 shrink-0 rounded-lg shadow-sm"
-              style={{
-                background: isValidThemeColor(form.themeColor)
-                  ? form.themeColor
-                  : DEFAULT_THEME_COLOR,
-                border: "1.5px solid var(--border)",
-              }}
-            />
-            <div>
-              <label htmlFor="f-theme-color" className="text-sm font-semibold">
-                テーマカラーを選ぶ
-              </label>
-              <div className="mt-1 flex items-center gap-2">
+        <button
+          type="button"
+          aria-label={refsOpen ? "参考資料を隠す" : "参考資料を表示"}
+          aria-expanded={refsOpen}
+          className="flex w-full flex-wrap items-center gap-x-2 gap-y-1 text-left"
+          onClick={() => setRefsOpen(!refsOpen)}
+        >
+          <span className="font-display text-lg font-bold">参考資料</span>
+          <span className="text-xs font-semibold" style={{ color: "var(--dim)" }}>任意</span>
+          {refCount > 0 && (
+            <span className="rounded-full px-2 py-0.5 text-xs font-bold text-white" style={{ background: "var(--teal)" }}>
+              {refCount}件
+            </span>
+          )}
+          <span aria-hidden="true" className="ml-auto text-sm" style={{ color: "var(--dim)" }}>
+            {refsOpen ? "▲" : "▼"}
+          </span>
+        </button>
+        {refsOpen && (
+          <div className="mt-3 space-y-4">
+            <p className="text-xs" style={{ color: "var(--dim)" }}>
+              参考資料・参考動画は「自動生成」の材料に使われます。空欄でも保存できます。
+            </p>
+            {onImageUrlChange && (
+              <div>
+                <label htmlFor="f-imgurl" className="text-sm font-semibold">画像URL（任意）</label>
                 <input
-                  id="f-theme-color"
-                  type="color"
-                  aria-label="テーマカラーを選ぶ"
-                  className="h-10 w-14 shrink-0 cursor-pointer rounded-lg"
-                  style={{ border: "1.5px solid var(--border)", background: "var(--surface)" }}
-                  value={
-                    isValidThemeColor(form.themeColor)
-                      ? form.themeColor.toLowerCase()
-                      : DEFAULT_THEME_COLOR
-                  }
-                  onChange={(e) =>
-                    set({ themeColor: e.target.value, themeColorSource: "manual" })
-                  }
-                />
-                <input
-                  aria-label="テーマカラー（16進数）"
-                  className="w-24 rounded-lg px-2 py-1.5 text-sm"
+                  id="f-imgurl"
+                  {...FIELDS.addImageByUrl.url}
+                  aria-label="画像URL（任意）"
+                  className={`${inputCls} mt-1 ${imageUrlDisabled ? "opacity-50" : ""}`}
                   style={inputStyle}
-                  value={form.themeColor}
-                  maxLength={7}
-                  placeholder="#64748b"
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    set({
-                      themeColor: v,
-                      themeColorSource: isValidThemeColor(v.trim())
-                        ? "manual"
-                        : form.themeColorSource,
-                    });
-                  }}
+                  value={imageUrl ?? ""}
+                  placeholder="https://…"
+                  disabled={imageUrlDisabled}
+                  onChange={(e) => onImageUrlChange(e.target.value)}
                 />
-                <ThemeSourceBadge source={form.themeColorSource} />
+                <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
+                  アップロード・見た目の指定とは併用できません。
+                </p>
+                {imageUrlSpecified && (
+                  <img src={(imageUrl ?? "").trim()} alt="URLで指定した画像のプレビュー" className="mt-2 h-32 w-32 rounded-xl object-contain" style={{ background: "var(--surface-alt)" }} onError={(e) => { (e.target as HTMLImageElement).style.display = "none"; }} />
+                )}
               </div>
+            )}
+            <div>
+              <span className="text-sm font-semibold">参考資料URL（複数可）</span>
+              {form.bgLinks.length === 0 && (
+                <div className="mt-2 flex gap-2">
+                  <input aria-label="参考資料URL 1" className={inputCls} style={inputStyle} value="" placeholder="https://…" onChange={(e) => set({ bgLinks: [e.target.value] })} />
+                </div>
+              )}
+              {form.bgLinks.map((link, i) => (
+                <div key={i} className="mt-2 flex gap-2">
+                  <input aria-label={`参考資料URL ${i + 1}`} className={inputCls} style={inputStyle} value={link} placeholder="https://…" onChange={(e) => { const next = [...form.bgLinks]; next[i] = e.target.value; set({ bgLinks: next }); }} />
+                  <button type="button" aria-label={`参考資料URL ${i + 1} を削除`} className="shrink-0 rounded-lg px-3 text-sm font-semibold shadow-sm transition hover:opacity-90 active:scale-[0.98]" style={{ border: "1.5px solid var(--border)", background: "var(--surface-alt)" }} onClick={() => set({ bgLinks: form.bgLinks.filter((_, j) => j !== i) })}>削除</button>
+                </div>
+              ))}
+              <button type="button" aria-label="参考資料URLを追加" className="mt-2 rounded-lg px-3 py-1.5 text-sm font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98]" style={{ border: "1.5px solid var(--border)", background: "var(--surface-alt)" }} onClick={() => set({ bgLinks: [...form.bgLinks, ""] })}>＋ URLを追加</button>
+            </div>
+            <div>
+              <span className="text-sm font-semibold">参考動画URL（複数可）</span>
+              <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>字幕のある動画を指定してください（YouTube推奨、再生リスト可）。取り込みは「自動生成」で行います（保存だけでは取り込まれません）。</p>
+              {form.bgVideoUrls.length === 0 && (
+                <div className="mt-2 flex gap-2">
+                  <input aria-label="参考動画URL 1" className={inputCls} style={inputStyle} value="" placeholder="https://…（YouTubeの動画URL／再生リストURL）" onChange={(e) => set({ bgVideoUrls: [e.target.value] })} />
+                </div>
+              )}
+              {form.bgVideoUrls.map((link, i) => (
+                <div key={i} className="mt-2">
+                  <div className="flex gap-2">
+                    <input aria-label={`参考動画URL ${i + 1}`} className={inputCls} style={inputStyle} value={link} placeholder="https://…" onChange={(e) => { const next = [...form.bgVideoUrls]; next[i] = e.target.value; set({ bgVideoUrls: next }); }} />
+                    <button type="button" aria-label={`参考動画URL ${i + 1} を削除`} className="shrink-0 rounded-lg px-3 text-sm font-semibold shadow-sm transition hover:opacity-90 active:scale-[0.98]" style={{ border: "1.5px solid var(--border)", background: "var(--surface-alt)" }} onClick={() => set({ bgVideoUrls: form.bgVideoUrls.filter((_, j) => j !== i) })}>削除</button>
+                  </div>
+                  {isYouTubePlaylistUrl(link) && (
+                    <p className="mt-1 text-xs font-semibold" style={{ color: "var(--teal)" }}>再生リストです（中の動画を取り込みます）</p>
+                  )}
+                </div>
+              ))}
+              <button type="button" aria-label="参考動画URLを追加" className="mt-2 rounded-lg px-3 py-1.5 text-sm font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98]" style={{ border: "1.5px solid var(--border)", background: "var(--surface-alt)" }} onClick={() => set({ bgVideoUrls: [...form.bgVideoUrls, ""] })}>＋ 動画URLを追加</button>
             </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              aria-label="テーマカラーを自動取得に戻す"
-              className="rounded-lg px-3 py-1.5 text-sm font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98]"
-              style={{ border: "1.5px solid var(--border)", background: "var(--surface-alt)" }}
-              onClick={() => {
-                const derived = deriveThemeColorFromElements(form.elements);
-                set({
-                  themeColor: derived ?? DEFAULT_THEME_COLOR,
-                  themeColorSource: derived ? "auto" : "default",
-                });
-              }}
-            >
-              自動取得に戻す（要素から）
-            </button>
-            <span className="text-xs" style={{ color: "var(--dim)" }}>
-              画像がある場合は、画像の差し替え・代表画像の変更時にその主要色で自動更新されます（手動指定のときは更新されません）。
-            </span>
-          </div>
-        </fieldset>
-      </div>
+        )}
+      </section>
 
-      {/* オプション切替 */}
-      <div>
-        <button type="button" aria-label={effectiveShowOptional ? "オプションを隠す" : "オプションを表示"} aria-expanded={effectiveShowOptional} className="w-full rounded-lg px-4 py-2.5 text-sm font-bold" style={{ border: "1px solid var(--border)", background: "var(--surface-alt)" }} onClick={toggleOptional}>
-          {effectiveShowOptional ? "オプションを隠す ▲" : "オプションを表示 ▼（呼び方・話し方・微調整・音声など）"}
+      {/* 4. オプション（畳む） */}
+      <section
+        aria-label="その他の設定"
+        className="rounded-xl p-3"
+        style={{ border: "1px solid var(--border)", background: "var(--surface)" }}
+      >
+        <button
+          type="button"
+          aria-label={effectiveShowOptional ? "その他の設定を隠す" : "その他の設定を表示"}
+          aria-expanded={effectiveShowOptional}
+          className="flex w-full flex-wrap items-center gap-x-2 gap-y-1 text-left"
+          onClick={toggleOptional}
+        >
+          <span className="font-display text-lg font-bold">その他の設定</span>
+          <span aria-hidden="true" className="ml-auto text-sm" style={{ color: "var(--dim)" }}>
+            {effectiveShowOptional ? "▲" : "▼"}
+          </span>
         </button>
-        <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>オプションは既定では非表示です。必須だけでも保存できます。</p>
-      </div>
-
-      {effectiveShowOptional && (
-        <div className="space-y-6 rounded-xl p-3" style={{ border: "1px solid var(--border)", background: "var(--surface)" }} aria-label="オプション設定">
-          <fieldset className="space-y-3">
-            <legend className="font-display text-base font-bold">オプション: お気に入り</legend>
+        {effectiveShowOptional && (
+          <div className="mt-3 space-y-4">
             <label className="flex min-h-9 items-center gap-2 text-sm">
               <input type="checkbox" className="h-5 w-5" checked={form.favorite} onChange={(e) => set({ favorite: e.target.checked })} />
-              お気に入り（ピン留め）にする
+              一覧の上にピン留めする
             </label>
-          </fieldset>
-
-          <fieldset className="space-y-3">
-            <legend className="font-display text-base font-bold">オプション: 口調の設定・補正と微調整</legend>
-            <p className="rounded-lg p-3 text-sm" style={{ background: "var(--surface-alt)" }}>
-              未記入の欄は自動生成が使われます。記入した欄は自動生成より優先されます。自動生成された値も各欄に表示されますので、情報不足や誤りがあれば書き換えて補正してください（書き換えた欄は「手動指定」になり、再生成でも上書きされません）。
-            </p>
-            {(
-              [
-                { id: "f-first-person", label: "一人称", field: "speechFirstPerson" as const, sourceKey: "first_person" as const, value: form.speechFirstPerson, placeholder: "例: わたくし / ワシ / 僕", maxLength: 500 },
-                { id: "f-second-person", label: "二人称", field: "speechSecondPerson" as const, sourceKey: "second_person" as const, value: form.speechSecondPerson, placeholder: "例: あなた / お主 / 君", maxLength: 500 },
-                { id: "f-call", label: "私の呼び方", field: "callUserAs" as const, sourceKey: "call_user_as" as const, value: form.callUserAs, placeholder: "空なら既定の呼び方", maxLength: 500 },
-                { id: "f-catchphrase", label: "口癖", field: "speechCatchphrase" as const, sourceKey: "catchphrase" as const, value: form.speechCatchphrase, placeholder: "例: ホーッホッホッホッホ（高笑い）", maxLength: 1000 },
-              ]
-            ).map((row) => (
-              <div key={row.id}>
-                <div className="flex items-center gap-2">
-                  <label htmlFor={row.id} className="text-sm font-semibold">{row.label}</label>
-                  <SpeechSourceBadge source={form.speechSources[row.sourceKey] ?? (row.value.trim() ? "manual" : null)} hasValue={!!row.value.trim()} />
-                </div>
-                <input
-                  id={row.id}
-                  className={inputCls}
-                  style={inputStyle}
-                  value={row.value}
-                  maxLength={row.maxLength}
-                  placeholder={row.placeholder}
-                  onChange={(e) =>
-                    set({
-                      [row.field]: e.target.value,
-                      speechSources: {
-                        ...form.speechSources,
-                        [row.sourceKey]: e.target.value.trim() ? "manual" : null,
-                      },
-                    } as Partial<FormState>)
-                  }
-                />
-              </div>
-            ))}
-            <div>
-              <div className="flex items-center gap-2">
-                <label htmlFor="f-speech-memo" className="text-sm font-semibold">語尾・口調メモ（自由記述）</label>
-                <SpeechSourceBadge source={form.speechSources.memo ?? (form.speechMemo.trim() ? "manual" : null)} hasValue={!!form.speechMemo.trim()} />
-              </div>
-              <textarea id="f-speech-memo" className={inputCls} style={inputStyle} rows={2} value={form.speechMemo} maxLength={2000} placeholder="例: 語尾は〜じゃ／〜わい。丁寧だが尊大。短文で畳みかける" onChange={(e) => set({ speechMemo: e.target.value, speechSources: { ...form.speechSources, memo: e.target.value.trim() ? "manual" : null } })} />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <label htmlFor="f-speech" className="text-sm font-semibold">話し方スタイル文（任意）</label>
-                <SpeechSourceBadge source={form.speechSources.style ?? (form.speechStyle.trim() ? "manual" : null)} hasValue={!!form.speechStyle.trim()} />
-              </div>
-              <textarea id="f-speech" className={inputCls} style={inputStyle} rows={3} value={form.speechStyle} placeholder="口調全体の説明文。空なら未設定" onChange={(e) => set({ speechStyle: e.target.value, speechSources: { ...form.speechSources, style: e.target.value.trim() ? "manual" : null } })} />
-              {!form.speechStyle.trim() && <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>現在: 未設定</p>}
-            </div>
-            <label className="flex min-h-9 items-center gap-2 text-sm">
-              <input type="checkbox" className="h-5 w-5" checked={form.speechInferred} onChange={(e) => set({ speechInferred: e.target.checked })} />
-              この話し方は推定（バックグラウンドからの推定として「推定」と表示する）
-            </label>
-            <div className="grid gap-4 sm:grid-cols-2">
-              <TuningSlider label="口調の丁寧さ" value={form.tuning.politeness} lowLabel="くだけた" highLabel="とても丁寧" onChange={(v) => set({ tuning: { ...form.tuning, politeness: v } })} />
-              <TuningSlider label="明るさ・テンション" value={form.tuning.brightness} lowLabel="落ち着いた" highLabel="ハイテンション" onChange={(v) => set({ tuning: { ...form.tuning, brightness: v } })} />
-              <TuningSlider label="応答の長さ" value={form.tuning.length} lowLabel="短く" highLabel="長く詳しく" onChange={(v) => set({ tuning: { ...form.tuning, length: v } })} />
-              <TuningSlider label="絵文字の量" value={form.tuning.emoji} lowLabel="使わない" highLabel="多め" onChange={(v) => set({ tuning: { ...form.tuning, emoji: v } })} />
-            </div>
-            <div>
-              <label htmlFor="f-freenote" className="text-sm font-semibold">微調整の追加指示（自由入力）</label>
-              <input id="f-freenote" className={inputCls} style={inputStyle} value={form.tuning.free_note} maxLength={1000} onChange={(e) => set({ tuning: { ...form.tuning, free_note: e.target.value } })} />
-            </div>
-          </fieldset>
-
-          <fieldset className="space-y-3">
-            <legend className="font-display text-base font-bold">オプション: 音声設定（将来の音声会話用・今は保存のみ）</legend>
-            <div className="grid gap-3 sm:grid-cols-2">
+            <fieldset className="space-y-3">
+              <legend className="font-display text-base font-bold">このアバターだけの記憶</legend>
               <div>
-                <label htmlFor="f-voice-kind" className="text-sm font-semibold">声の種類</label>
-                <input id="f-voice-kind" className={inputCls} style={inputStyle} value={form.voiceKind} placeholder="未設定" onChange={(e) => set({ voiceKind: e.target.value })} />
+                <label htmlFor="f-memory" className="text-sm font-semibold">記憶の内容</label>
+                <textarea id="f-memory" className={inputCls} style={inputStyle} rows={3} value={form.avatarMemory} onChange={(e) => set({ avatarMemory: e.target.value })} />
               </div>
-              <div>
-                <label htmlFor="f-voice-speed" className="text-sm font-semibold">話速</label>
-                <input id="f-voice-speed" className={inputCls} style={inputStyle} value={form.voiceSpeed} placeholder="未設定（例: 1.0）" onChange={(e) => set({ voiceSpeed: e.target.value })} />
-              </div>
-            </div>
-          </fieldset>
-
-          <fieldset className="space-y-3">
-            <legend className="font-display text-base font-bold">オプション: アバター固有の記憶・切替設定</legend>
-            <div>
-              <label htmlFor="f-memory" className="text-sm font-semibold">アバター固有の記憶（このアバターのときだけ読み込まれます）</label>
-              <textarea id="f-memory" className={inputCls} style={inputStyle} rows={3} value={form.avatarMemory} onChange={(e) => set({ avatarMemory: e.target.value })} />
-            </div>
-            <label className="flex min-h-9 items-center gap-2 text-sm">
-              <input type="checkbox" className="h-5 w-5" checked={form.useSharedInfo} onChange={(e) => set({ useSharedInfo: e.target.checked })} />
-              共有情報（呼び方の既定値・好み・PC構成など）を使う
-            </label>
-            <p className="text-xs" style={{ color: "var(--dim)" }}>会話履歴は切り替えたアバターに一切渡しません（固定仕様のため設定項目はありません）。</p>
-          </fieldset>
-        </div>
-      )}
+              <p className="text-xs" style={{ color: "var(--dim)" }}>会話履歴は他のアバターに引き継がれません。</p>
+            </fieldset>
+            {optionsSlot}
+          </div>
+        )}
+      </section>
     </div>
   );
 }
@@ -2138,6 +3537,101 @@ type View =
   | { kind: "detail"; id: string }
   | { kind: "trash" };
 
+// The whole image inside its frame: a blurred copy fills the frame
+// behind the object-contain original, so nothing is cropped. The
+// caller owns the frame element (size, border, background); this is
+// the image pair inside it.
+function FramedImage({
+  src,
+  alt,
+  blurClass,
+  lazy = true,
+}: {
+  src: string;
+  alt: string;
+  blurClass: string;
+  lazy?: boolean;
+}) {
+  return (
+    <>
+      <img
+        src={src}
+        alt=""
+        aria-hidden="true"
+        loading={lazy ? "lazy" : undefined}
+        decoding="async"
+        className={`absolute inset-0 h-full w-full scale-110 object-cover opacity-40 ${blurClass}`}
+      />
+      <img
+        src={src}
+        alt={alt}
+        loading={lazy ? "lazy" : undefined}
+        decoding="async"
+        className="relative h-full w-full object-contain"
+      />
+    </>
+  );
+}
+
+function ActiveBadge({ compact = false }: { compact?: boolean }) {
+  return (
+    <span
+      className={
+        compact
+          ? "shrink-0 rounded-full px-2 py-0.5 text-xs font-bold whitespace-nowrap text-white"
+          : "rounded-full px-2 py-0.5 text-xs font-bold text-white"
+      }
+      style={{ background: "var(--teal)" }}
+    >
+      ● 使用中
+    </span>
+  );
+}
+
+function DefaultBadge({ compact = false }: { compact?: boolean }) {
+  return (
+    <span
+      className={
+        compact
+          ? "shrink-0 rounded-full px-2 py-0.5 text-xs font-semibold whitespace-nowrap"
+          : "rounded-full px-2 py-0.5 text-xs font-semibold"
+      }
+      style={{ border: "1px solid var(--border)", color: "var(--dim)" }}
+    >
+      デフォルト
+    </span>
+  );
+}
+
+// The switch / pin mutations every card shape shares (list card,
+// focus view, grid tile): requestSwitch shows the canned phrase via
+// onPhrase (CR-04); both refresh the profile list on success and
+// report failures through the caller's error state.
+function useProfileQuickActions(
+  profile: Profile,
+  onPhrase: (phrase: string) => void,
+  setError: (msg: string) => void,
+) {
+  const queryClient = useQueryClient();
+  const switchMut = useMutation({
+    mutationFn: async () => await api.requestSwitch({ profile_id: profile.id }),
+    onSuccess: (r) => {
+      onPhrase(r.phrase);
+      void queryClient.invalidateQueries({ queryKey: ["profiles"] });
+    },
+    onError: (e) =>
+      setError(e instanceof Error ? e.message : "切り替えの準備に失敗しました。"),
+  });
+  const favMut = useMutation({
+    mutationFn: async () =>
+      await api.toggleFavorite({ id: profile.id, favorite: !profile.favorite }),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["profiles"] }),
+    onError: (e) =>
+      setError(e instanceof Error ? e.message : "ピン留めの変更に失敗しました。"),
+  });
+  return { switchMut, favMut };
+}
+
 function ProfileCard({
   profile,
   onOpen,
@@ -2147,23 +3641,12 @@ function ProfileCard({
   onOpen: () => void;
   onPhrase: (phrase: string) => void;
 }) {
-  const queryClient = useQueryClient();
   const [error, setError] = useState("");
-  const switchMut = useMutation({
-    mutationFn: async () => await api.requestSwitch({ profile_id: profile.id }),
-    onSuccess: (r) => {
-      // CR-04: show the canned phrase right after creating the request.
-      onPhrase(r.phrase);
-      void queryClient.invalidateQueries({ queryKey: ["profiles"] });
-    },
-    onError: (e) => setError(e instanceof Error ? e.message : "切替リクエストに失敗しました。"),
-  });
-  const favMut = useMutation({
-    mutationFn: async () =>
-      await api.toggleFavorite({ id: profile.id, favorite: !profile.favorite }),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["profiles"] }),
-    onError: (e) => setError(e instanceof Error ? e.message : "お気に入りの変更に失敗しました。"),
-  });
+  const { switchMut, favMut } = useProfileQuickActions(
+    profile,
+    onPhrase,
+    setError,
+  );
 
   // CR-10: every list card has the SAME fixed height (h-64) regardless of
   // the profile — long names/greetings/summaries are truncated inside
@@ -2201,22 +3684,8 @@ function ProfileCard({
               </button>
             </div>
             <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
-              {profile.is_active && (
-                <span
-                  className="shrink-0 rounded-full px-2 py-0.5 text-xs font-bold whitespace-nowrap text-white"
-                  style={{ background: "var(--teal)" }}
-                >
-                  ● 使用中
-                </span>
-              )}
-              {profile.is_default && (
-                <span
-                  className="shrink-0 rounded-full px-2 py-0.5 text-xs font-semibold whitespace-nowrap"
-                  style={{ border: "1px solid var(--border)", color: "var(--dim)" }}
-                >
-                  既定
-                </span>
-              )}
+              {profile.is_active && <ActiveBadge compact />}
+              {profile.is_default && <DefaultBadge compact />}
               <span className="shrink-0">
                 <PreparationBadge profile={profile} />
               </span>
@@ -2245,8 +3714,10 @@ function ProfileCard({
                 : "未設定")}
           </p>
           <p className="mt-0.5 truncate text-xs" style={{ color: "var(--dim)" }}>
-            呼び方: {profile.call_user_as ?? "未設定（既定）"} ／ 最終使用:{" "}
+            呼び方: {profile.call_user_as ?? "未設定（デフォルト）"} ／ 最終使用:{" "}
             {profile.last_used_at ? fmtDate(profile.last_used_at) : "未使用"}
+            {profile.categories.length > 0 &&
+              ` ／ カテゴリ: ${profile.categories.map((p) => p.join("/")).join("、")}`}
           </p>
         </div>
         {error && (
@@ -2259,19 +3730,23 @@ function ProfileCard({
             <button
               type="button"
               aria-label={`${profile.name}に切り替える`}
-              className="flex-1 rounded-lg px-3 py-2 text-sm font-bold text-white"
+              className="flex-1 rounded-lg px-3 py-2 text-sm font-bold text-white disabled:opacity-60"
               style={{ background: "var(--accent)" }}
-              disabled={switchMut.isPending}
+              disabled={switchMut.isPending || profile.pending_switch_count > 0}
               onClick={() => switchMut.mutate()}
             >
-              {switchMut.isPending ? "リクエスト作成中…" : "切り替える"}
+              {switchMut.isPending
+                ? "切り替え中…"
+                : profile.pending_switch_count > 0
+                  ? "切替待ち"
+                  : "切り替える"}
             </button>
           ) : (
             <span
               className="flex flex-1 items-center justify-center rounded-lg px-3 py-2 text-sm font-semibold"
               style={{ background: "var(--surface-alt)", color: "var(--dim)" }}
             >
-              現在のアバターです
+              今のアバターです
             </span>
           )}
           <button
@@ -2293,7 +3768,7 @@ function ProfileCard({
 // image, the name and main status badges, and a framed overview of the
 // character background (link summary first, else an excerpt of the
 // handwritten background text, else the profile summary; key points such
-// as 私の扱い / 呼び方 are listed inside the same frame). Prev/next arrow
+// as 私との関係 / 呼び方 are listed inside the same frame). Prev/next arrow
 // buttons move through the same ordered list as 一覧表示 and wrap around
 // at both ends. The main actions （切り替え / 詳細・編集 / ピン留め） work
 // exactly like on the list cards.
@@ -2316,45 +3791,31 @@ function FocusView({
   profile,
   index,
   total,
-  profiles,
   direction,
   prevProfile,
   nextProfile,
   onPrev,
   onNext,
-  onJump,
   onOpen,
   onPhrase,
 }: {
   profile: Profile;
   index: number;
   total: number;
-  profiles: Profile[];
   direction: "next" | "prev";
   prevProfile: Profile | null;
   nextProfile: Profile | null;
   onPrev: () => void;
   onNext: () => void;
-  onJump: (id: string) => void;
   onOpen: () => void;
   onPhrase: (phrase: string) => void;
 }) {
-  const queryClient = useQueryClient();
   const [error, setError] = useState("");
-  const switchMut = useMutation({
-    mutationFn: async () => await api.requestSwitch({ profile_id: profile.id }),
-    onSuccess: (r) => {
-      onPhrase(r.phrase);
-      void queryClient.invalidateQueries({ queryKey: ["profiles"] });
-    },
-    onError: (e) => setError(e instanceof Error ? e.message : "切替リクエストに失敗しました。"),
-  });
-  const favMut = useMutation({
-    mutationFn: async () =>
-      await api.toggleFavorite({ id: profile.id, favorite: !profile.favorite }),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["profiles"] }),
-    onError: (e) => setError(e instanceof Error ? e.message : "お気に入りの変更に失敗しました。"),
-  });
+  const { switchMut, favMut } = useProfileQuickActions(
+    profile,
+    onPhrase,
+    setError,
+  );
 
   const src = primaryThumbSrc(profile);
   // CR-10: the focus card is tinted/bordered with the theme color too.
@@ -2435,8 +3896,11 @@ function FocusView({
   };
 
   return (
-    <section aria-label="フォーカス表示" className="mt-4">
-      <div className="relative">
+    <section aria-label="1件表示" className="mt-4">
+      {/* overflow-x-clip: the slide-in animation translates the card
+          56px sideways; without clipping that widens the page and it
+          scrolls horizontally at phone width. */}
+      <div className="relative overflow-x-clip">
         {total > 1 && prevProfile && renderPeek(prevProfile, "left")}
         {total > 1 && nextProfile && renderPeek(nextProfile, "right")}
         <div className="relative z-10 px-7 sm:px-10">
@@ -2458,18 +3922,11 @@ function FocusView({
                 background: `color-mix(in srgb, ${color} 12%, var(--surface-alt))`,
               }}
             >
-              <img
-                src={src}
-                alt=""
-                aria-hidden="true"
-                decoding="async"
-                className="absolute inset-0 h-full w-full scale-110 object-cover opacity-40 blur-xl"
-              />
-              <img
+              <FramedImage
                 src={src}
                 alt={`${profile.name}の画像`}
-                decoding="async"
-                className="relative h-full w-full object-contain"
+                blurClass="blur-xl"
+                lazy={false}
               />
             </div>
           ) : (
@@ -2497,22 +3954,8 @@ function FocusView({
               <h2 className="font-display text-2xl font-bold break-all">
                 {profile.name}
               </h2>
-              {profile.is_active && (
-                <span
-                  className="rounded-full px-2 py-0.5 text-xs font-bold text-white"
-                  style={{ background: "var(--teal)" }}
-                >
-                  ● 使用中
-                </span>
-              )}
-              {profile.is_default && (
-                <span
-                  className="rounded-full px-2 py-0.5 text-xs font-semibold"
-                  style={{ border: "1px solid var(--border)", color: "var(--dim)" }}
-                >
-                  既定
-                </span>
-              )}
+              {profile.is_active && <ActiveBadge />}
+              {profile.is_default && <DefaultBadge />}
               <PreparationBadge profile={profile} showDetail />
               <PendingApplyBadge profile={profile} />
               <PortrayalFailedBadge profile={profile} />
@@ -2537,7 +3980,7 @@ function FocusView({
               }}
             >
               <h3 className="text-xs font-bold" style={{ color: "var(--dim)" }}>
-                キャラクター背景の概要
+                人物設定
               </h3>
               <dl className="mt-2 text-sm">
                 <div
@@ -2556,7 +3999,7 @@ function FocusView({
                   style={{ borderTop: "1px solid var(--border)" }}
                 >
                   <dt className="font-semibold" style={{ color: "var(--dim)" }}>
-                    要約
+                    短い説明
                   </dt>
                   <dd className="break-words whitespace-pre-wrap">
                     {overview || "未設定"}
@@ -2567,11 +4010,11 @@ function FocusView({
                   style={{ borderTop: "1px solid var(--border)" }}
                 >
                   <dt className="font-semibold" style={{ color: "var(--dim)" }}>
-                    私の扱い
+                    私との関係
                   </dt>
                   <dd className="break-words">
                     {profile.background.user_relationship ??
-                      "未指定（背景や呼び方から自然に推定）"}
+                      "未設定（人物設定から決まります）"}
                   </dd>
                 </div>
                 <div
@@ -2582,7 +4025,7 @@ function FocusView({
                     呼び方
                   </dt>
                   <dd className="break-words">
-                    {profile.call_user_as ?? "未設定（既定）"}
+                    {profile.call_user_as ?? "未設定（デフォルト）"}
                   </dd>
                 </div>
                 <div
@@ -2609,19 +4052,23 @@ function FocusView({
                 <button
                   type="button"
                   aria-label={`${profile.name}に切り替える`}
-                  className="flex-1 rounded-lg px-3 py-2.5 text-sm font-bold text-white"
+                  className="flex-1 rounded-lg px-3 py-2.5 text-sm font-bold text-white disabled:opacity-60"
                   style={{ background: "var(--accent)" }}
-                  disabled={switchMut.isPending}
+                  disabled={switchMut.isPending || profile.pending_switch_count > 0}
                   onClick={() => switchMut.mutate()}
                 >
-                  {switchMut.isPending ? "リクエスト作成中…" : "切り替える"}
+                  {switchMut.isPending
+                    ? "切り替え中…"
+                    : profile.pending_switch_count > 0
+                      ? "切替待ち"
+                      : "切り替える"}
                 </button>
               ) : (
                 <span
                   className="flex flex-1 items-center justify-center rounded-lg px-3 py-2.5 text-sm font-semibold"
                   style={{ background: "var(--surface-alt)", color: "var(--dim)" }}
                 >
-                  現在のアバターです
+                  今のアバターです
                 </span>
               )}
               <button
@@ -2641,7 +4088,7 @@ function FocusView({
           <>
             <button
               type="button"
-              aria-label="前のプロファイル"
+              aria-label="前のアバター"
               className={`${arrowClass} left-0`}
               style={arrowStyle}
               onClick={onPrev}
@@ -2650,7 +4097,7 @@ function FocusView({
             </button>
             <button
               type="button"
-              aria-label="次のプロファイル"
+              aria-label="次のアバター"
               className={`${arrowClass} right-0`}
               style={arrowStyle}
               onClick={onNext}
@@ -2661,34 +4108,9 @@ function FocusView({
         )}
       </div>
 
-      <div className="mt-3 flex flex-col items-center gap-1.5">
-        <p className="text-sm font-semibold" aria-live="polite">
-          {index + 1} / {total}
-        </p>
-        {total > 1 && (
-          <div className="flex flex-wrap justify-center gap-1.5">
-            {profiles.map((p, i) => (
-              <button
-                key={p.id}
-                type="button"
-                aria-label={`${i + 1}番目（${p.name}）へ移動`}
-                aria-current={i === index ? "true" : undefined}
-                className="rounded-full transition"
-                style={{
-                  width: i === index ? 22 : 10,
-                  height: 10,
-                  minHeight: 10,
-                  background:
-                    i === index
-                      ? (p.theme_color || DEFAULT_THEME_COLOR)
-                      : "var(--border)",
-                }}
-                onClick={() => onJump(p.id)}
-              />
-            ))}
-          </div>
-        )}
-      </div>
+      <p className="mt-3 text-center text-sm font-semibold" aria-live="polite">
+        {index + 1} / {total}
+      </p>
     </section>
   );
 }
@@ -2715,19 +4137,34 @@ function GridTile({
   onOpen: () => void;
   onPhrase: (phrase: string) => void;
 }) {
-  const queryClient = useQueryClient();
   const [error, setError] = useState("");
-  const switchMut = useMutation({
-    mutationFn: async () => await api.requestSwitch({ profile_id: profile.id }),
-    onSuccess: (r) => {
-      onPhrase(r.phrase);
-      void queryClient.invalidateQueries({ queryKey: ["profiles"] });
-    },
-    onError: (e) => setError(e instanceof Error ? e.message : "切替リクエストに失敗しました。"),
-  });
+  const { switchMut } = useProfileQuickActions(profile, onPhrase, setError);
   const src = primaryThumbSrc(profile);
   const color = profile.theme_color || DEFAULT_THEME_COLOR;
   const switchPending = profile.pending_switch_count > 0;
+  // One status badge per tile, by priority:
+  // 要対応 > 切替待ち > 反映待ち > 準備中.
+  // 切替待ち outranks the generic 反映待ち because it is the explicit
+  // switch the user asked for and still has to trigger from chat —
+  // folding it into 反映待ち hid an old pending switch. 要対応 stays
+  // first (a failure needs fixing before anything else), and even
+  // then the tile's button below still reads 切替待ち, so a pending
+  // switch is never fully hidden.
+  const tileStatus =
+    profile.preparation.status === "needs_attention" ||
+    profile.background.portrayal_focus_status === "failed"
+      ? { label: "失敗あり", background: "var(--accent)" }
+      : profile.pending_switch_count > 0
+        ? { label: "切替待ち", background: "var(--gold)" }
+        : profile.pending_apply_count > 0
+          ? { label: "反映待ち", background: "var(--gold)" }
+          : profile.preparation.status === "preparing"
+            ? autoGenerationRunningLabels(profile).length > 0
+              ? { label: "作成中", background: "var(--gold)" }
+              : { label: "未作成", background: "var(--gold)" }
+            : autoGenerationNotGeneratedLabels(profile).length > 0
+              ? { label: "作り直しが必要", background: "var(--gold)" }
+              : null;
   return (
     <div
       className="flex min-w-0 flex-col overflow-hidden rounded-xl"
@@ -2744,24 +4181,21 @@ function GridTile({
         onClick={onOpen}
       >
         <span className="relative block aspect-square w-full overflow-hidden" style={{ background: `color-mix(in srgb, ${color} 12%, var(--surface-alt))` }}>
+          {tileStatus && (
+            <span
+              className="absolute top-1 right-1 z-10 rounded-full px-1.5 py-0.5 text-[10px] font-bold whitespace-nowrap text-white sm:text-xs"
+              style={{ background: tileStatus.background }}
+              aria-label={`状態: ${tileStatus.label}`}
+            >
+              {tileStatus.label}
+            </span>
+          )}
           {src ? (
-            <>
-              <img
-                src={src}
-                alt=""
-                aria-hidden="true"
-                loading="lazy"
-                decoding="async"
-                className="absolute inset-0 h-full w-full scale-110 object-cover opacity-40 blur-lg"
-              />
-              <img
-                src={src}
-                alt={`${profile.name}のサムネイル`}
-                loading="lazy"
-                decoding="async"
-                className="relative h-full w-full object-contain"
-              />
-            </>
+            <FramedImage
+              src={src}
+              alt={`${profile.name}の画像`}
+              blurClass="blur-lg"
+            />
           ) : (
             <span
               aria-label={`${profile.name}の画像は未設定`}
@@ -2772,8 +4206,13 @@ function GridTile({
             </span>
           )}
         </span>
-        <span className="block w-full truncate px-1 py-1.5 text-center text-[11px] leading-4 font-semibold sm:px-1.5 sm:text-sm sm:leading-5">
-          {profile.name}
+        <span className="flex w-full items-center justify-center gap-0.5 px-1 py-1.5 text-[11px] leading-4 font-semibold sm:px-1.5 sm:text-sm sm:leading-5">
+          {profile.favorite && (
+            <span aria-label="ピン留め中" style={{ color: "var(--gold)" }}>
+              ★
+            </span>
+          )}
+          <span className="min-w-0 truncate">{profile.name}</span>
         </span>
       </button>
       <div className="mt-auto px-1 pb-1.5 sm:px-1.5">
@@ -2793,7 +4232,7 @@ function GridTile({
             disabled={switchMut.isPending || switchPending}
             onClick={() => switchMut.mutate()}
           >
-            {switchMut.isPending ? "作成中…" : switchPending ? "切替待ち" : "切替"}
+            {switchMut.isPending ? "切り替え中…" : switchPending ? "切替待ち" : "切り替え"}
           </button>
         )}
         {error && (
@@ -2816,8 +4255,8 @@ function GridView({
   onPhrase: (phrase: string) => void;
 }) {
   return (
-    <section aria-label="グリッド表示" className="mt-4">
-      <div className="grid grid-cols-5 gap-2 sm:gap-3">
+    <section aria-label="タイル表示" className="mt-4">
+      <div className="grid grid-cols-3 gap-2 sm:grid-cols-5 sm:gap-3">
         {profiles.map((p) => (
           <GridTile
             key={p.id}
@@ -2844,6 +4283,626 @@ function nameMatchesSearch(name: string, query: string): boolean {
   return foldKana(name).includes(foldKana(query));
 }
 
+// ---------------------------------------------------------------------------
+// Categories (same mechanism as the chara-chat app): the server stores
+// an adjacency list (parent_id); the tree, ancestors, and descendants
+// are derived here for display. Profiles carry only the name paths of
+// their directly assigned categories plus the local ids.
+// ---------------------------------------------------------------------------
+
+type Category = ApiResponse<typeof api, "listCategories">["categories"][number];
+
+type CategoryNode = { category: Category; children: CategoryNode[] };
+
+function buildCategoryTree(categories: Category[]): CategoryNode[] {
+  const byId = new Map(categories.map((c) => [c.id, c]));
+  const nodes = new Map<string, CategoryNode>(
+    categories.map((c) => [c.id, { category: c, children: [] }]),
+  );
+  const roots: CategoryNode[] = [];
+  for (const c of categories) {
+    const node = nodes.get(c.id);
+    if (!node) continue;
+    const parent =
+      c.parent_id && byId.has(c.parent_id) ? nodes.get(c.parent_id) : undefined;
+    if (parent) parent.children.push(node);
+    else roots.push(node);
+  }
+  return roots;
+}
+
+function categoryDescendantIdSet(
+  categories: Category[],
+  id: string,
+): Set<string> {
+  const out = new Set<string>();
+  const queue = [id];
+  while (queue.length > 0) {
+    const cur = queue.shift() as string;
+    for (const c of categories) {
+      if (c.parent_id === cur && !out.has(c.id)) {
+        out.add(c.id);
+        queue.push(c.id);
+      }
+    }
+  }
+  return out;
+}
+
+function categoryAncestorIds(categories: Category[], id: string): string[] {
+  const byId = new Map(categories.map((c) => [c.id, c]));
+  const out: string[] = [];
+  const seen = new Set<string>();
+  let cur = byId.get(id)?.parent_id ?? null;
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    out.push(cur);
+    cur = byId.get(cur)?.parent_id ?? null;
+  }
+  return out;
+}
+
+function categoryPathLabel(categories: Category[], id: string): string {
+  const byId = new Map(categories.map((c) => [c.id, c]));
+  const names: string[] = [];
+  const seen = new Set<string>();
+  let cur: string | null = id;
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    const row = byId.get(cur);
+    if (!row) break;
+    names.unshift(row.name);
+    cur = row.parent_id;
+  }
+  return names.join(" / ");
+}
+
+// Flattened tree order (for select options), each with its full path.
+function flattenCategoryTree(
+  categories: Category[],
+): { id: string; label: string; depth: number }[] {
+  const out: { id: string; label: string; depth: number }[] = [];
+  const walk = (nodes: CategoryNode[], depth: number) => {
+    for (const n of nodes) {
+      out.push({
+        id: n.category.id,
+        label: categoryPathLabel(categories, n.category.id),
+        depth,
+      });
+      walk(n.children, depth + 1);
+    }
+  };
+  walk(buildCategoryTree(categories), 0);
+  return out;
+}
+
+function CategoryChips({ paths }: { paths: string[][] }) {
+  if (paths.length === 0) return null;
+  return (
+    <span className="flex flex-wrap gap-1">
+      {paths.map((p) => (
+        <span
+          key={p.join("/")}
+          className="inline-block rounded-full px-2 py-0.5 text-xs font-semibold"
+          style={{
+            background: "var(--surface-alt)",
+            border: "1px solid var(--border)",
+            color: "var(--text)",
+          }}
+        >
+          {p.join(" / ")}
+        </span>
+      ))}
+    </span>
+  );
+}
+
+// Hierarchical checkbox tree for assigning categories to a profile.
+// Ancestor exclusion: checking a category unchecks its ancestors, and
+// a category with a checked descendant cannot be checked (disabled) —
+// the server applies the same normalization on save.
+function CategoryTreeCheckboxes({
+  categories,
+  selected,
+  onChange,
+}: {
+  categories: Category[];
+  selected: string[];
+  onChange: (ids: string[]) => void;
+}) {
+  const tree = useMemo(() => buildCategoryTree(categories), [categories]);
+  if (categories.length === 0) {
+    return (
+      <p className="text-sm" style={{ color: "var(--dim)" }}>
+        カテゴリはまだありません。一覧の「カテゴリ管理」から作れます。
+      </p>
+    );
+  }
+  const toggle = (id: string, checked: boolean) => {
+    const next = new Set(selected);
+    if (checked) {
+      next.add(id);
+      for (const anc of categoryAncestorIds(categories, id)) next.delete(anc);
+    } else {
+      next.delete(id);
+    }
+    onChange([...next]);
+  };
+  const renderNodes = (nodes: CategoryNode[], depth: number) => (
+    <ul className={depth > 0 ? "ml-5 space-y-1" : "space-y-1"}>
+      {nodes.map((n) => {
+        const id = n.category.id;
+        const checked = selected.includes(id);
+        const blockedByDescendant =
+          !checked &&
+          selected.some((s) => categoryDescendantIdSet(categories, id).has(s));
+        return (
+          <li key={id}>
+            <label
+              className="flex min-h-9 items-center gap-2 text-sm"
+              style={
+                blockedByDescendant
+                  ? { color: "var(--dim)" }
+                  : undefined
+              }
+            >
+              <input
+                type="checkbox"
+                className="h-5 w-5 shrink-0"
+                aria-label={`カテゴリ「${n.category.name}」を付ける`}
+                checked={checked}
+                disabled={blockedByDescendant}
+                onChange={(e) => toggle(id, e.target.checked)}
+              />
+              <span className="break-all">{n.category.name}</span>
+              {blockedByDescendant && (
+                <span className="text-xs">（子カテゴリが選択中）</span>
+              )}
+            </label>
+            {n.children.length > 0 && renderNodes(n.children, depth + 1)}
+          </li>
+        );
+      })}
+    </ul>
+  );
+  return renderNodes(tree, 0);
+}
+
+// One row of the category manager: name + profile count, with inline
+// controls for adding a child, renaming, changing the parent, and
+// deleting (children are reparented to this category's parent).
+function CategoryManagerRow({
+  node,
+  categories,
+  depth,
+  onError,
+}: {
+  node: CategoryNode;
+  categories: Category[];
+  depth: number;
+  onError: (msg: string) => void;
+}) {
+  const queryClient = useQueryClient();
+  const c = node.category;
+  const [addingChild, setAddingChild] = useState(false);
+  const [childName, setChildName] = useState("");
+  const [renaming, setRenaming] = useState(false);
+  const [renameText, setRenameText] = useState(c.name);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  // Parent change is staged locally and applied with the save button,
+  // like renaming (not immediately on select).
+  const [parentId, setParentId] = useState(c.parent_id ?? "");
+  useEffect(() => {
+    setParentId(c.parent_id ?? "");
+  }, [c.parent_id]);
+  const parentDirty = parentId !== (c.parent_id ?? "");
+
+  const invalidate = () => {
+    void queryClient.invalidateQueries({ queryKey: ["categories"] });
+    void queryClient.invalidateQueries({ queryKey: ["profiles"] });
+  };
+  const createMut = useMutation({
+    mutationFn: async () =>
+      await api.createCategory({ name: childName.trim(), parent_id: c.id }),
+    onSuccess: () => {
+      setChildName("");
+      setAddingChild(false);
+      invalidate();
+    },
+    onError: (e) =>
+      onError(e instanceof Error ? e.message : "カテゴリの作成に失敗しました。"),
+  });
+  const updateMut = useMutation({
+    mutationFn: async (args: { name?: string; parent_id?: string | null }) =>
+      await api.updateCategory({ id: c.id, ...args }),
+    onSuccess: () => {
+      setRenaming(false);
+      invalidate();
+    },
+    onError: (e) =>
+      onError(e instanceof Error ? e.message : "カテゴリの変更に失敗しました。"),
+  });
+  const deleteMut = useMutation({
+    mutationFn: async () => await api.deleteCategory({ id: c.id }),
+    onSuccess: () => invalidate(),
+    onError: (e) =>
+      onError(e instanceof Error ? e.message : "カテゴリの削除に失敗しました。"),
+  });
+
+  // Valid parents: everything except this category and its descendants.
+  const descendants = categoryDescendantIdSet(categories, c.id);
+  const parentOptions = flattenCategoryTree(categories).filter(
+    (o) => o.id !== c.id && !descendants.has(o.id),
+  );
+  const inputCls = "rounded-lg px-2 py-1.5 text-sm";
+  const inputStyle = {
+    background: "var(--surface)",
+    border: "1px solid var(--border)",
+  };
+
+  return (
+    <li>
+      <div
+        className="rounded-lg p-2"
+        style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          {renaming ? (
+            <>
+              <label htmlFor={`cat-rename-${c.id}`} className="sr-only">
+                カテゴリ名
+              </label>
+              <input
+                id={`cat-rename-${c.id}`}
+                {...FIELDS.updateCategory.name}
+                className={`${inputCls} min-w-32 flex-1`}
+                style={inputStyle}
+                value={renameText}
+                onChange={(e) => setRenameText(e.target.value)}
+              />
+              <button
+                type="button"
+                aria-label={`「${c.name}」の名前を保存`}
+                className="rounded-lg px-3 py-1.5 text-sm font-bold text-white"
+                style={{ background: "var(--accent)" }}
+                disabled={!renameText.trim() || updateMut.isPending}
+                onClick={() => updateMut.mutate({ name: renameText.trim() })}
+              >
+                保存
+              </button>
+              <button
+                type="button"
+                aria-label="名前の変更をやめる"
+                className="rounded-lg px-3 py-1.5 text-sm"
+                style={{ border: "1px solid var(--border)" }}
+                onClick={() => {
+                  setRenameText(c.name);
+                  setRenaming(false);
+                }}
+              >
+                やめる
+              </button>
+            </>
+          ) : (
+            <>
+              <span className="min-w-0 flex-1 break-all text-sm font-semibold">
+                {c.name}
+                <span
+                  className="ml-2 text-xs font-normal"
+                  style={{ color: "var(--dim)" }}
+                >
+                  {c.profile_count}件
+                </span>
+              </span>
+              <button
+                type="button"
+                aria-label={`「${c.name}」に子カテゴリを追加`}
+                className="rounded-lg px-2.5 py-1.5 text-sm"
+                style={{ border: "1px solid var(--border)" }}
+                onClick={() => setAddingChild((v) => !v)}
+              >
+                子カテゴリを追加
+              </button>
+              <button
+                type="button"
+                aria-label={`「${c.name}」の名前を変更`}
+                className="rounded-lg px-2.5 py-1.5 text-sm"
+                style={{ border: "1px solid var(--border)" }}
+                onClick={() => {
+                  setRenameText(c.name);
+                  setRenaming(true);
+                }}
+              >
+                名前を変更
+              </button>
+              <button
+                type="button"
+                aria-label={`「${c.name}」を削除`}
+                className="rounded-lg px-2.5 py-1.5 text-sm font-semibold"
+                style={{ border: "1px solid var(--accent)", color: "var(--accent)" }}
+                onClick={() => setConfirmingDelete(true)}
+              >
+                削除
+              </button>
+            </>
+          )}
+        </div>
+        {!renaming && (
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <label
+              htmlFor={`cat-parent-${c.id}`}
+              className="text-xs"
+              style={{ color: "var(--dim)" }}
+            >
+              親カテゴリ
+            </label>
+            <select
+              id={`cat-parent-${c.id}`}
+              className={`${inputCls} max-w-full flex-1`}
+              style={inputStyle}
+              value={parentId}
+              disabled={updateMut.isPending}
+              onChange={(e) => setParentId(e.target.value)}
+            >
+              <option value="">（親なし）</option>
+              {parentOptions.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+            {parentDirty && (
+              <>
+                <button
+                  type="button"
+                  aria-label={`「${c.name}」の親カテゴリを保存`}
+                  className="rounded-lg px-3 py-1.5 text-sm font-bold text-white"
+                  style={{ background: "var(--accent)" }}
+                  disabled={updateMut.isPending}
+                  onClick={() =>
+                    updateMut.mutate({
+                      parent_id: parentId === "" ? null : parentId,
+                    })
+                  }
+                >
+                  {updateMut.isPending ? "保存中…" : "保存"}
+                </button>
+                <button
+                  type="button"
+                  aria-label="親カテゴリの変更をやめる"
+                  className="rounded-lg px-3 py-1.5 text-sm"
+                  style={{ border: "1px solid var(--border)" }}
+                  disabled={updateMut.isPending}
+                  onClick={() => setParentId(c.parent_id ?? "")}
+                >
+                  やめる
+                </button>
+              </>
+            )}
+          </div>
+        )}
+        {addingChild && (
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <label htmlFor={`cat-child-${c.id}`} className="sr-only">
+              子カテゴリ名
+            </label>
+            <input
+              id={`cat-child-${c.id}`}
+              {...FIELDS.createCategory.name}
+              className={`${inputCls} min-w-32 flex-1`}
+              style={inputStyle}
+              placeholder="子カテゴリ名"
+              value={childName}
+              onChange={(e) => setChildName(e.target.value)}
+            />
+            <button
+              type="button"
+              aria-label={`「${c.name}」に子カテゴリを作成`}
+              className="rounded-lg px-3 py-1.5 text-sm font-bold text-white"
+              style={{ background: "var(--accent)" }}
+              disabled={!childName.trim() || createMut.isPending}
+              onClick={() => createMut.mutate()}
+            >
+              作成
+            </button>
+          </div>
+        )}
+        {confirmingDelete && (
+          <div
+            className="mt-2 rounded-lg p-2 text-sm"
+            style={{ background: "var(--surface-alt)" }}
+            role="alert"
+          >
+            <p>
+              「{c.name}」を削除します。子カテゴリは
+              {c.parent_id
+                ? "親カテゴリの下へ移ります"
+                : "最上位へ移ります"}
+              。このカテゴリが付いたアバターからは外れます。
+            </p>
+            <div className="mt-2 flex gap-2">
+              <button
+                type="button"
+                aria-label={`「${c.name}」の削除を確定`}
+                className="rounded-lg px-3 py-1.5 text-sm font-bold text-white"
+                style={{ background: "var(--accent)" }}
+                disabled={deleteMut.isPending}
+                onClick={() => deleteMut.mutate()}
+              >
+                削除する
+              </button>
+              <button
+                type="button"
+                aria-label="削除をやめる"
+                className="rounded-lg px-3 py-1.5 text-sm"
+                style={{ border: "1px solid var(--border)" }}
+                onClick={() => setConfirmingDelete(false)}
+              >
+                やめる
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+      {node.children.length > 0 && (
+        <ul className="mt-2 ml-4 space-y-2">
+          {node.children.map((child) => (
+            <CategoryManagerRow
+              key={child.category.id}
+              node={child}
+              categories={categories}
+              depth={depth + 1}
+              onError={onError}
+            />
+          ))}
+        </ul>
+      )}
+    </li>
+  );
+}
+
+// Category management panel (create / rename / reparent / delete),
+// shown from the list screen.
+function CategoryManager() {
+  const queryClient = useQueryClient();
+  const categoriesQuery = useQuery({
+    queryKey: ["categories"],
+    queryFn: () => api.listCategories({}),
+  });
+  const categories = categoriesQuery.data?.categories ?? [];
+  const tree = useMemo(() => buildCategoryTree(categories), [categories]);
+  const [newName, setNewName] = useState("");
+  const [error, setError] = useState("");
+  const createMut = useMutation({
+    mutationFn: async () =>
+      await api.createCategory({ name: newName.trim(), parent_id: null }),
+    onSuccess: () => {
+      setNewName("");
+      setError("");
+      void queryClient.invalidateQueries({ queryKey: ["categories"] });
+    },
+    onError: (e) =>
+      setError(e instanceof Error ? e.message : "カテゴリの作成に失敗しました。"),
+  });
+
+  return (
+    <section
+      aria-label="カテゴリ管理"
+      className="mt-3 rounded-2xl p-3"
+      style={{ background: "var(--surface)", border: "1.5px solid var(--border)" }}
+    >
+      <h2 className="font-display text-base font-bold">カテゴリ管理</h2>
+      <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
+        カテゴリは親子に分けられます。削除すると、子カテゴリはその親の下へ移ります。
+      </p>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <label htmlFor="cat-new-root" className="sr-only">
+          新しいカテゴリ名
+        </label>
+        <input
+          id="cat-new-root"
+          {...FIELDS.createCategory.name}
+          className="min-w-40 flex-1 rounded-lg px-3 py-2 text-sm"
+          style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
+          placeholder="新しいカテゴリ名"
+          value={newName}
+          onChange={(e) => setNewName(e.target.value)}
+        />
+        <button
+          type="button"
+          aria-label="カテゴリを作成"
+          className="rounded-lg px-4 py-2 text-sm font-bold text-white"
+          style={{ background: "var(--accent)" }}
+          disabled={!newName.trim() || createMut.isPending}
+          onClick={() => createMut.mutate()}
+        >
+          カテゴリを作成
+        </button>
+      </div>
+      {error && (
+        <p className="mt-2 text-sm" style={{ color: "var(--accent)" }} role="alert">
+          {error}
+        </p>
+      )}
+      {categoriesQuery.isPending && (
+        <p className="mt-3 text-sm" style={{ color: "var(--dim)" }}>
+          読み込み中…
+        </p>
+      )}
+      {categoriesQuery.data && categories.length === 0 && (
+        <p className="mt-3 text-sm" style={{ color: "var(--dim)" }}>
+          カテゴリはまだありません。上の欄から作れます。
+        </p>
+      )}
+      {tree.length > 0 && (
+        <ul className="mt-3 space-y-2">
+          {tree.map((n) => (
+            <CategoryManagerRow
+              key={n.category.id}
+              node={n}
+              categories={categories}
+              depth={0}
+              onError={setError}
+            />
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+// The detail screen's category assignment editor. Selection is owned by
+// DetailView and saved together with the profile body by the form's save
+// buttons — there is no separate category save.
+function ProfileCategoryEditor({
+  profile,
+  selected,
+  onChange,
+}: {
+  profile: Profile;
+  selected: string[];
+  onChange: (ids: string[]) => void;
+}) {
+  const categoriesQuery = useQuery({
+    queryKey: ["categories"],
+    queryFn: () => api.listCategories({}),
+  });
+  const categories = categoriesQuery.data?.categories ?? [];
+  return (
+    <section aria-label="カテゴリ">
+      <p className="text-sm font-semibold">カテゴリ（任意）</p>
+      {profile.categories.length > 0 ? (
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <span className="text-xs" style={{ color: "var(--dim)" }}>付いているカテゴリ:</span>
+          <CategoryChips paths={profile.categories} />
+        </div>
+      ) : (
+        <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>
+          カテゴリは付いていません。
+        </p>
+      )}
+      <div className="mt-3">
+        {categoriesQuery.isPending ? (
+          <p className="text-sm" style={{ color: "var(--dim)" }}>
+            読み込み中…
+          </p>
+        ) : (
+          <CategoryTreeCheckboxes
+            categories={categories}
+            selected={selected}
+            onChange={onChange}
+          />
+        )}
+      </div>
+      <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
+        子カテゴリを選ぶと親は選べません。変更は保存ボタンで一緒に保存されます。
+        {categories.length > 0 &&
+          "カテゴリの作成・変更は、一覧の「カテゴリ管理」から行えます。"}
+      </p>
+    </section>
+  );
+}
+
 // The list screen's display mode and sort order persist server-side
 // (ui_settings via getUiSettings/setUiSetting) so a reload restores the
 // last-used view. localStorage cannot be used for this: the artifact
@@ -2857,7 +4916,15 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
   const [sort, setSortState] = useState<ListSort>("last_used");
   const [search, setSearch] = useState("");
   const [phrase, setPhrase] = useState<string | null>(null);
+  // 今のアバターを取り込む: the Space cannot read the live avatar, so
+  // the button shows the canned phrase and the chat side imports it.
+  const [showImportPhrase, setShowImportPhrase] = useState(false);
   const [importError, setImportError] = useState("");
+  // First-run guide (shown once, right after the default 「Muse」
+  // profile is seeded in a fresh environment): local hide for instant
+  // feedback; the server records the dismissal so it never reappears.
+  const [guideDismissed, setGuideDismissed] = useState(false);
+  const [guideError, setGuideError] = useState("");
   const importRef = useRef<HTMLInputElement>(null);
   // CR-09: display mode. Default is the classic list; focus mode shows one
   // profile large with prev/next arrows. CR-26 adds grid mode (5-column
@@ -2897,14 +4964,57 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
     setModeState(v);
     savePrefMut.mutate({ key: "list_mode", value: v });
   };
+  // Category filter: the selected category plus all its descendants
+  // (the server expands the set). "" = no filter.
+  const [categoryFilter, setCategoryFilter] = useState("");
+  const [showCategoryManager, setShowCategoryManager] = useState(false);
+  // Phone header: search + create stay on the first row; everything else
+  // folds into this menu (always shown inline on wider screens).
+  const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
+  // 取込 menu (top of the list): JSON import and 今のアバターを取り込む
+  // live behind this one button instead of taking two slots in the
+  // header row. Closes on item selection, outside click, or Escape.
+  const [importMenuOpen, setImportMenuOpen] = useState(false);
+  const importMenuRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!importMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (
+        importMenuRef.current &&
+        !importMenuRef.current.contains(e.target as Node)
+      )
+        setImportMenuOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setImportMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [importMenuOpen]);
+  const categoriesQuery = useQuery({
+    queryKey: ["categories"],
+    queryFn: () => api.listCategories({}),
+  });
+  const categoryOptions = useMemo(
+    () => flattenCategoryTree(categoriesQuery.data?.categories ?? []),
+    [categoriesQuery.data],
+  );
   const [focusId, setFocusId] = useState<string | null>(null);
   // CR-11: travel direction of the last focus move, driving the
   // slide+fade animation direction in the focus carousel.
   const [focusDir, setFocusDir] = useState<"next" | "prev">("next");
 
   const list = useQuery({
-    queryKey: ["profiles", sort],
-    queryFn: () => api.listProfiles({ sort }),
+    queryKey: ["profiles", sort, categoryFilter],
+    queryFn: () =>
+      api.listProfiles({
+        sort,
+        ...(categoryFilter ? { category_id: categoryFilter } : {}),
+      }),
   });
 
   // CR-15: recent generation requests are fetched including failed ones
@@ -2916,6 +5026,14 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
     queryKey: ["gen-open"],
     queryFn: () =>
       api.listGenerationRequests({ only_open: false, limit: 30 }),
+    // Poll while requests are open so in-app auto-generation
+    // completion/failure reflects on the list without a reload.
+    refetchInterval: (query) =>
+      (query.state.data?.requests ?? []).some(
+        (r) => r.status === "pending" || r.status === "processing",
+      )
+        ? 5000
+        : false,
   });
   const openApplies = (openGen.data?.requests ?? []).filter(
     (r) =>
@@ -2955,6 +5073,12 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
       ? active
       : undefined;
   const defaultProfile = (list.data?.profiles ?? []).find((p) => p.is_default);
+  // The switch-request panel lives at the bottom of the card list
+  // (user preference). Visibility of a pending switch does not depend
+  // on that placement: the profile itself carries a 「切替待ち」 badge
+  // in every view, and the panel starts expanded with its open count
+  // on the heading while a request is unprocessed, so the copyable
+  // phrase stays reachable at the bottom.
 
   // CR-09: focus navigation runs over the same filtered/sorted sequence
   // the list shows (active profile included). When focusId is unset or no
@@ -3017,6 +5141,19 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
     },
   });
 
+  const dismissGuideMut = useMutation({
+    mutationFn: async () => await api.dismissFirstRunGuide({}),
+    onSuccess: () => {
+      setGuideDismissed(true);
+      setGuideError("");
+      void queryClient.invalidateQueries({ queryKey: ["profiles"] });
+    },
+    onError: (e) =>
+      setGuideError(
+        e instanceof Error ? e.message : "案内を閉じられませんでした。",
+      ),
+  });
+
   // When a switch request is created from any card / tile / focus view
   // (or the reset-to-default button), the canned-phrase box with its
   // copy button appears at the top of this screen, while the button
@@ -3039,8 +5176,11 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
 
   return (
     <div ref={topRef}>
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="min-w-40 flex-1">
+      {/* Row 1 (all widths): search + create. On phones the rest of the
+          controls fold into the その他 menu below; on wider screens they
+          form the second row. */}
+      <div className="flex items-center gap-2">
+        <div className="min-w-0 flex-1">
           <label htmlFor="search" className="sr-only">
             名前で検索
           </label>
@@ -3053,135 +5193,249 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
             onChange={(e) => setSearch(e.target.value)}
           />
         </div>
-        <div>
-          <label htmlFor="sort" className="sr-only">
-            並べ替え
-          </label>
-          <select
-            id="sort"
-            className="rounded-lg px-2 py-2 text-sm"
-            style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
-            value={sort}
-            onChange={(e) => setSort(e.target.value as typeof sort)}
-          >
-            <option value="last_used">最終使用順</option>
-            <option value="name">名前順</option>
-            <option value="created">作成順</option>
-          </select>
-        </div>
         <button
           type="button"
           aria-label="新しいアバターを作成"
-          className="rounded-lg px-4 py-2 text-sm font-bold text-white"
+          className="shrink-0 rounded-lg px-4 py-2 text-sm font-bold text-white"
           style={{ background: "var(--accent)" }}
           onClick={() => navigate({ kind: "create" })}
         >
           ＋ 作成
         </button>
+        <button
+          type="button"
+          aria-label="その他の操作"
+          aria-expanded={headerMenuOpen}
+          className="shrink-0 rounded-lg px-3 py-2 text-sm font-semibold sm:hidden"
+          style={{ border: "1px solid var(--border)", background: "var(--surface)" }}
+          onClick={() => {
+            setImportMenuOpen(false);
+            setHeaderMenuOpen((v) => !v);
+          }}
+        >
+          その他 {headerMenuOpen ? "▲" : "▼"}
+        </button>
       </div>
 
       <div
-        className="mt-3 inline-flex overflow-hidden rounded-lg"
-        style={{ border: "1.5px solid var(--border)" }}
-        role="group"
-        aria-label="表示モード"
+        className={`${headerMenuOpen ? "flex" : "hidden"} mt-2 flex-col gap-2 sm:flex sm:flex-row sm:flex-wrap sm:items-center`}
       >
-        <button
-          type="button"
-          aria-label="一覧表示"
-          aria-pressed={mode === "list"}
-          className="px-4 py-2 text-sm font-bold"
-          style={
-            mode === "list"
-              ? { background: "var(--accent)", color: "var(--accent-ink)" }
-              : { background: "var(--surface)", color: "var(--dim)" }
-          }
-          onClick={() => setMode("list")}
-        >
-          一覧表示
-        </button>
-        <button
-          type="button"
-          aria-label="フォーカス表示"
-          aria-pressed={mode === "focus"}
-          className="px-4 py-2 text-sm font-bold"
-          style={
-            mode === "focus"
-              ? { background: "var(--accent)", color: "var(--accent-ink)" }
-              : { background: "var(--surface)", color: "var(--dim)" }
-          }
-          onClick={() => setMode("focus")}
-        >
-          フォーカス表示
-        </button>
-        <button
-          type="button"
-          aria-label="グリッド表示"
-          aria-pressed={mode === "grid"}
-          className="px-4 py-2 text-sm font-bold"
-          style={
-            mode === "grid"
-              ? { background: "var(--accent)", color: "var(--accent-ink)" }
-              : { background: "var(--surface)", color: "var(--dim)" }
-          }
-          onClick={() => setMode("grid")}
-        >
-          グリッド表示
-        </button>
-      </div>
-
-      <div className="mt-2 flex flex-wrap gap-2">
-        <button
-          type="button"
-          aria-label="ゴミ箱を開く"
-          className="rounded-lg px-3 py-1.5 text-sm"
-          style={{ border: "1px solid var(--border)" }}
-          onClick={() => navigate({ kind: "trash" })}
-        >
-          ゴミ箱
-        </button>
-        <button
-          type="button"
-          aria-label="プロファイルJSONを読み込む"
-          className="rounded-lg px-3 py-1.5 text-sm font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98]"
-          style={{ border: "1.5px solid var(--border)", background: "var(--surface-alt)" }}
-          onClick={() => importRef.current?.click()}
-        >
-          JSONを読み込む
-        </button>
-        <input
-          ref={importRef}
-          type="file"
-          accept="application/json,.json"
-          aria-label="読み込むJSONファイル"
-          className="hidden"
-          onChange={async (e) => {
-            const file = e.target.files?.[0];
-            e.target.value = "";
-            if (!file) return;
-            const text = await file.text();
-            importMut.mutate(text);
-          }}
-        />
-        {defaultProfile && !defaultProfile.is_active && (
+        <div className="flex flex-wrap items-center gap-2">
+          <div>
+            <label htmlFor="sort" className="sr-only">
+              並べ替え
+            </label>
+            <select
+              id="sort"
+              className="rounded-lg px-2 py-2 text-sm"
+              style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
+              value={sort}
+              onChange={(e) => setSort(e.target.value as typeof sort)}
+            >
+              <option value="last_used">最終使用順</option>
+              <option value="name">名前順</option>
+              <option value="created">作成順</option>
+            </select>
+          </div>
+          <div>
+            <label htmlFor="category-filter" className="sr-only">
+              カテゴリで絞り込み
+            </label>
+            <select
+              id="category-filter"
+              className="max-w-56 rounded-lg px-2 py-2 text-sm"
+              style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+            >
+              <option value="">全カテゴリ</option>
+              {categoryOptions.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div
+            className="inline-flex overflow-hidden rounded-lg"
+            style={{ border: "1.5px solid var(--border)" }}
+            role="group"
+            aria-label="表示の仕方"
+          >
+            {(
+              [
+                ["list", "一覧表示"],
+                ["focus", "1件表示"],
+                ["grid", "タイル表示"],
+              ] as const
+            ).map(([m, label]) => (
+              <button
+                key={m}
+                type="button"
+                aria-label={label}
+                aria-pressed={mode === m}
+                className="px-3 py-2 text-sm font-bold sm:px-4"
+                style={
+                  mode === m
+                    ? { background: "var(--accent)", color: "var(--accent-ink)" }
+                    : { background: "var(--surface)", color: "var(--dim)" }
+                }
+                onClick={() => setMode(m)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+        {/* Top of the list keeps only the everyday actions: カテゴリ管理
+            and the 取込 menu. ゴミ箱 sits below the card list and above
+            the switch-request panel, and デフォルトアバターに戻す at
+            the very bottom, away from the other buttons. */}
+        <div className="flex flex-wrap gap-2">
           <button
             type="button"
-            aria-label="既定アバターに戻す"
+            aria-label="カテゴリ管理を開く"
+            aria-expanded={showCategoryManager}
             className="rounded-lg px-3 py-1.5 text-sm font-semibold"
-            style={{ border: "1px solid var(--border)" }}
-            disabled={resetMut.isPending}
-            onClick={() => resetMut.mutate()}
+            style={
+              showCategoryManager
+                ? { background: "var(--accent)", color: "var(--accent-ink)", border: "1px solid var(--accent)" }
+                : { border: "1px solid var(--border)" }
+            }
+            onClick={() => setShowCategoryManager((v) => !v)}
           >
-            既定アバターに戻す
+            カテゴリ管理
           </button>
-        )}
+          <div ref={importMenuRef} className="relative">
+            <button
+              type="button"
+              aria-label="取り込みメニュー"
+              aria-haspopup="true"
+              aria-expanded={importMenuOpen}
+              className="rounded-lg px-3 py-1.5 text-sm font-semibold"
+              style={
+                importMenuOpen || showImportPhrase
+                  ? { background: "var(--accent)", color: "var(--accent-ink)", border: "1px solid var(--accent)" }
+                  : { border: "1px solid var(--border)" }
+              }
+              onClick={() => setImportMenuOpen((v) => !v)}
+            >
+              取り込み {importMenuOpen ? "▲" : "▼"}
+            </button>
+            {importMenuOpen && (
+              <div
+                aria-label="取り込み"
+                className="absolute left-0 top-full z-30 mt-1 flex w-64 max-w-[calc(100vw-2rem)] flex-col gap-1 rounded-xl p-1.5 shadow-lg"
+                style={{
+                  background: "var(--surface)",
+                  border: "1px solid var(--border)",
+                }}
+              >
+                <button
+                  type="button"
+                  aria-label="書き出したファイル（JSON）を読み込む"
+                  className="rounded-lg px-3 py-2 text-left text-sm font-semibold transition hover:opacity-80"
+                  style={{ background: "var(--surface-alt)" }}
+                  onClick={() => {
+                    setImportMenuOpen(false);
+                    importRef.current?.click();
+                  }}
+                >
+                  ファイルから読み込む（JSON）
+                </button>
+                <button
+                  type="button"
+                  aria-label="今のアバターを取り込む"
+                  aria-expanded={showImportPhrase}
+                  className="rounded-lg px-3 py-2 text-left text-sm font-semibold transition hover:opacity-80"
+                  style={
+                    showImportPhrase
+                      ? { background: "var(--accent)", color: "var(--accent-ink)" }
+                      : { background: "var(--surface-alt)" }
+                  }
+                  onClick={() => {
+                    setImportMenuOpen(false);
+                    setShowImportPhrase((v) => !v);
+                  }}
+                >
+                  今のアバターを取り込む
+                </button>
+              </div>
+            )}
+          </div>
+          <input
+            ref={importRef}
+            type="file"
+            accept="application/json,.json"
+            aria-label="読み込むファイル（JSON）"
+            className="hidden"
+            onChange={async (e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (!file) return;
+              const text = await file.text();
+              importMut.mutate(text);
+            }}
+          />
+        </div>
       </div>
+      {list.data?.first_run_guide && !guideDismissed && (
+        <section
+          aria-label="初回案内"
+          className="mt-3 rounded-xl p-4"
+          style={{
+            background: "var(--surface)",
+            border: "1.5px solid var(--gold)",
+          }}
+        >
+          <h2 className="text-base font-bold">
+            はじめに：今のアバターを取り込みましょう
+          </h2>
+          <p className="mt-1 text-sm">
+            デフォルトのアバター「Muse」を登録しました。
+            今のアバターが「Muse」でない場合は、
+            下の文をチャットに貼って取り込んでください。
+            取り込んだ後、そのアバターに切り替えると使えます。
+            デフォルトのままの場合は、この案内を閉じてそのまま使えます。
+          </p>
+          <PhraseBox kind="import" phrase={IMPORT_CURRENT_AVATAR_PHRASE} />
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              aria-label="初回案内を閉じる"
+              className="rounded-lg px-3 py-1.5 text-sm font-semibold"
+              style={{ border: "1px solid var(--border)" }}
+              disabled={dismissGuideMut.isPending}
+              onClick={() => dismissGuideMut.mutate()}
+            >
+              案内を閉じる
+            </button>
+            {guideError && (
+              <span className="text-xs font-semibold" style={{ color: "var(--accent)" }}>
+                {guideError}
+              </span>
+            )}
+          </div>
+        </section>
+      )}
+      {list.data && (
+        <p className="mt-2 text-sm" style={{ color: "var(--dim)" }} aria-live="polite">
+          {search.trim()
+            ? `「${search.trim()}」の検索結果: ${profiles.length}件`
+            : `表示中: ${profiles.length}件`}
+        </p>
+      )}
       {importError && (
         <p className="mt-2 text-sm" style={{ color: "var(--accent)" }}>
           {importError}
         </p>
       )}
       {phrase && <PhraseBox phrase={phrase} />}
+      {showImportPhrase && (
+        <PhraseBox kind="import" phrase={IMPORT_CURRENT_AVATAR_PHRASE} />
+      )}
+
+      {showCategoryManager && <CategoryManager />}
 
       {list.isPending && <p className="mt-6 text-sm">読み込み中…</p>}
       {list.error && (
@@ -3189,43 +5443,54 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
           読み込みに失敗しました。再度お試しください。
         </p>
       )}
-      {list.data && list.data.profiles.length === 0 && (
+      {list.data && list.data.profiles.length === 0 && !categoryFilter && (
         <p className="mt-6 text-sm" style={{ color: "var(--dim)" }}>
-          プロファイルがまだありません。「＋ 作成」から作れます。
+          アバターがまだありません。「＋ 作成」から作れます。
+        </p>
+      )}
+      {list.data && search.trim() && profiles.length === 0 && (
+        <div
+          className="mt-6 rounded-xl p-4 text-center"
+          style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
+        >
+          <p className="text-sm font-semibold">
+            「{search.trim()}」に一致するアバターはありません
+          </p>
+          <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>
+            検索語を変えるか、検索を消して全て表示してください。
+          </p>
+          <button
+            type="button"
+            aria-label="検索を消す"
+            className="mt-3 rounded-lg px-4 py-2 text-sm font-bold text-white"
+            style={{ background: "var(--accent)" }}
+            onClick={() => setSearch("")}
+          >
+            検索を消す
+          </button>
+        </div>
+      )}
+      {list.data && !search.trim() && categoryFilter && profiles.length === 0 && (
+        <p className="mt-6 text-sm" style={{ color: "var(--dim)" }}>
+          このカテゴリ（子カテゴリを含む）のアバターはありません。絞り込みを解除するか、アバターの詳細でカテゴリを付けてください。
         </p>
       )}
 
-      {mode === "focus" && list.data && profiles.length === 0 && (
-        <p className="mt-6 text-sm" style={{ color: "var(--dim)" }}>
-          該当するプロファイルがありません。検索条件を変えるか、一覧表示で確認してください。
-        </p>
-      )}
       {mode === "focus" && focusProfile && (
         <FocusView
           profile={focusProfile}
           index={focusIndex}
           total={profiles.length}
-          profiles={profiles}
           direction={focusDir}
           prevProfile={focusPrevProfile}
           nextProfile={focusNextProfile}
           onPrev={() => focusStep(-1)}
           onNext={() => focusStep(1)}
-          onJump={(id) => {
-            const target = profiles.findIndex((p) => p.id === id);
-            if (target >= 0) setFocusDir(target >= focusIndex ? "next" : "prev");
-            setFocusId(id);
-          }}
           onOpen={() => navigate({ kind: "detail", id: focusProfile.id })}
           onPhrase={(ph) => setPhrase(ph)}
         />
       )}
 
-      {mode === "grid" && list.data && profiles.length === 0 && (
-        <p className="mt-6 text-sm" style={{ color: "var(--dim)" }}>
-          該当するプロファイルがありません。検索条件を変えるか、一覧表示で確認してください。
-        </p>
-      )}
       {mode === "grid" && profiles.length > 0 && (
         <GridView
           profiles={profiles}
@@ -3238,7 +5503,7 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
           every other profile (same fixed height, whole-image frame,
           theme color) — it is only marked 使用中 inside the card. */}
       {mode === "list" && shownActive && (
-        <section aria-label="アクティブアバター" className="mt-4">
+        <section aria-label="使用中のアバター" className="mt-4">
           <ProfileCard
             profile={shownActive}
             onOpen={() => navigate({ kind: "detail", id: shownActive.id })}
@@ -3260,6 +5525,22 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
         </div>
       )}
 
+      {/* ゴミ箱 sits below the card list and above the request panels,
+          instead of in the header row. */}
+      <div className="mt-6 flex flex-wrap gap-2">
+        <button
+          type="button"
+          aria-label="ゴミ箱を開く"
+          className="rounded-lg px-3 py-1.5 text-sm"
+          style={{ border: "1px solid var(--border)" }}
+          onClick={() => navigate({ kind: "trash" })}
+        >
+          ゴミ箱
+        </button>
+      </div>
+
+      {/* Request panels sit below the card list (and ゴミ箱) in every
+          display mode. */}
       {list.data && (
         <SwitchStatusPanel
           requests={list.data.switch_requests}
@@ -3272,10 +5553,11 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
       )}
 
       {openApplies.length > 0 && (
-        <section aria-label="反映待ちのプロファイル更新" className="mt-4">
-          <h2 className="font-display text-base font-bold">
-            反映待ちのプロファイル更新
-          </h2>
+        <CollapsiblePanel
+          title="今のアバターへの反映待ち"
+          count={openApplies.length}
+          ariaLabel="今のアバターへの反映待ち"
+        >
           <ul className="mt-2 space-y-2">
             {openApplies.map((r) => (
               <li
@@ -3294,7 +5576,7 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
                     ⏳ 反映待ち
                   </span>
                   <span className="text-sm font-semibold">
-                    {r.profile_name ?? "（プロファイル不明）"}
+                    {r.profile_name ?? "（名前不明のアバター）"}
                   </span>
                   <StatusChip status={r.status} />
                   <span className="text-xs" style={{ color: "var(--dim)" }}>
@@ -3302,7 +5584,7 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
                   </span>
                   <span className="ml-auto">
                     <RequestDeleteButton
-                      ariaSubject={`「${r.profile_name ?? "プロファイル不明"}」のプロファイル反映リクエスト`}
+                      ariaSubject={`「${r.profile_name ?? "名前不明のアバター"}」の今のアバターへの反映`}
                       deleteFn={async () =>
                         await api.deleteGenerationRequest({ request_id: r.id })
                       }
@@ -3310,13 +5592,13 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
                   </span>
                 </div>
                 <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>
-                  「保存して今すぐ反映」のリクエストです。下の定型文をチャットに貼って送信すると、口調・名前・呼び方が即時適用され、画像が変わっていれば候補生成→選択→セットまで進みます。
+                  「保存して今すぐ反映」の分です。下の文をチャットに貼ると反映されます。
                 </p>
                 {r.phrase && <PhraseBox phrase={r.phrase} kind="apply" />}
               </li>
             ))}
           </ul>
-        </section>
+        </CollapsiblePanel>
       )}
 
       {/* CR-15: every other deletable generation request (open or failed,
@@ -3324,10 +5606,11 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
           discarded from here. Completed requests are history and are not
           listed. */}
       {dismissibleGen.length > 0 && (
-        <section aria-label="生成リクエスト（未処理・失敗）" className="mt-4">
-          <h2 className="font-display text-base font-bold">
-            生成リクエスト（未処理・失敗）
-          </h2>
+        <CollapsiblePanel
+          title="実行待ち・失敗の記録"
+          count={dismissibleGen.length}
+          ariaLabel="実行待ち・失敗の記録"
+        >
           <ul className="mt-2 space-y-2">
             {dismissibleGen.map((r) => (
               <li
@@ -3343,7 +5626,7 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
                     {genKindLabel(r.kind)}
                   </span>
                   <span className="text-sm">
-                    {r.profile_name ?? "（プロファイル不明）"}
+                    {r.profile_name ?? "（名前不明のアバター）"}
                   </span>
                   <StatusChip status={r.status} />
                   <span className="text-xs" style={{ color: "var(--dim)" }}>
@@ -3351,7 +5634,7 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
                   </span>
                   <span className="ml-auto">
                     <RequestDeleteButton
-                      ariaSubject={`「${r.profile_name ?? "プロファイル不明"}」の${genKindLabel(r.kind)}リクエスト`}
+                      ariaSubject={`「${r.profile_name ?? "名前不明のアバター"}」の${genKindLabel(r.kind)}の記録`}
                       deleteFn={async () =>
                         await api.deleteGenerationRequest({ request_id: r.id })
                       }
@@ -3360,18 +5643,44 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
                 </div>
                 {r.status === "failed" && (
                   <p className="mt-1 text-sm" style={{ color: "var(--accent)" }}>
-                    失敗理由: {r.reason ?? "理由不明"}
+                    <FailureReason
+                      reason={r.reason}
+                      message={`${genKindLabel(r.kind)}に失敗しました。作り直すか、この記録を削除してください。`}
+                    />
                   </p>
                 )}
                 {(r.status === "pending" || r.status === "processing") && (
                   <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>
-                    未処理のリクエストです。消去すると破棄され、処理対象から外れます。
+                    自動で実行しています。削除すると取り消されます。
                   </p>
                 )}
               </li>
             ))}
           </ul>
-        </section>
+        </CollapsiblePanel>
+      )}
+
+      {/* デフォルトアバターに戻す sits alone at the very bottom,
+          separated by a divider and generous spacing so it is not
+          tapped by mistake. On success the phrase box appears at the
+          top and the page scrolls there (see the phrase effect
+          above). */}
+      {defaultProfile && !defaultProfile.is_active && (
+        <div
+          className="mt-12 border-t pb-2 pt-6"
+          style={{ borderColor: "var(--border)" }}
+        >
+          <button
+            type="button"
+            aria-label="デフォルトアバターに戻す"
+            className="rounded-lg px-3 py-1.5 text-sm font-semibold"
+            style={{ border: "1px solid var(--border)" }}
+            disabled={resetMut.isPending}
+            onClick={() => resetMut.mutate()}
+          >
+            デフォルトアバターに戻す
+          </button>
+        </div>
       )}
     </div>
   );
@@ -3417,7 +5726,7 @@ function CharaChatSyncField({
       style={{ border: "1.5px solid var(--teal)", background: "var(--surface)" }}
     >
       <legend className="font-display px-1 text-base font-bold">
-        キャラチャット連携
+        キャラチャットへの反映
       </legend>
       <label className="flex min-h-9 items-center gap-2 text-sm font-semibold">
         <input
@@ -3434,38 +5743,34 @@ function CharaChatSyncField({
             className="rounded-full px-2 py-0.5 text-xs font-bold"
             style={{ border: "1.5px solid var(--border)", color: "var(--dim)" }}
           >
-            連携先を確認中…
+            確認中…
           </span>
         ) : available ? (
           <span
             className="rounded-full px-2 py-0.5 text-xs font-bold text-white"
             style={{ background: "var(--teal)" }}
           >
-            自動反映可能
+            反映できます
           </span>
         ) : (
           <span
             className="rounded-full px-2 py-0.5 text-xs font-bold"
             style={{ border: "1.5px solid var(--accent)", color: "var(--accent)" }}
           >
-            自動反映不可
+            反映できません
           </span>
         )}
       </label>
-      {loading ? (
-        <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
-          連携できるアプリがあるか確認しています。
-        </p>
-      ) : available ? (
+      {loading ? null : available ? (
         <p className="mt-1 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
-          連携先アプリ{targetLabel ? `「${targetLabel}」` : ""}が見つかりました。オンのまま保存すると、保存と同時にこのプロファイルの反映リクエストが自動で作成され、連携先へ取り込まれます（変更がなければスキップされます）。
+          チェックしたまま保存すると{targetLabel ? `「${targetLabel}」` : "キャラチャット"}へ自動で反映されます。
           {lastSyncedAt
-            ? ` 前回の反映: ${fmtDate(lastSyncedAt)}`
-            : " まだ反映されたことはありません。"}
+            ? `前回反映した日時: ${fmtDate(lastSyncedAt)}`
+            : "まだ反映されていません。"}
         </p>
       ) : (
         <p className="mt-1 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
-          プロファイルの受け口（自己紹介 getAvatarReceiverInfo、または取り込み用インターフェース）を持つアプリがこの環境で見つからないため、自動反映は利用できません。保存や他の機能には影響しません。
+          キャラチャットが見つからないため使えません。保存には影響しません。
         </p>
       )}
     </fieldset>
@@ -3476,7 +5781,11 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
   const queryClient = useQueryClient();
   const [form, setForm] = useState<FormState>(emptyForm());
   const [showOptional, setShowOptional] = useState(false);
-  const [imageMode, setImageMode] = useState<"upload" | "url" | "elements" | "none">("url");
+  const [imageMode, setImageMode] = useState<"upload" | "url" | "elements" | "none">("none");
+  // 画像指定タブ（アップロード／見た目の指定）。タブ切替で imageMode を
+  // 連動させるが、選択ファイル・要素入力の値は保持する。画像URL入力中
+  // はタブが非活性になり、URLを空に戻すとタブ側のモードへ復帰する。
+  const [imageTab, setImageTab] = useState<"upload" | "elements">("upload");
   const [pendingUpload, setPendingUpload] = useState<{
     dataBase64: string;
     mimeType: "image/png" | "image/jpeg" | "image/webp";
@@ -3485,6 +5794,9 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
   const [imageUrl, setImageUrl] = useState("");
   const [nameError, setNameError] = useState("");
   const [saveError, setSaveError] = useState("");
+  // 自動生成プレビュー方式: 「自動生成」は保存せずプレビューを作り、
+  // 保存で採用される。
+  const preview = useAutoGenerationPreview();
   const [saving, setSaving] = useState(false);
   // CR-24: chara-chat auto-sync. The status query asks the server
   // whether a receiver app was discovered in this environment; the
@@ -3496,19 +5808,200 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
   });
   const [syncOverride, setSyncOverride] = useState<boolean | null>(null);
   const syncChecked = syncOverride ?? charaStatus.data?.available ?? false;
+  // Category assignment for the new profile (local ids; the server
+  // applies ancestor exclusion on save).
+  const categoriesQuery = useQuery({
+    queryKey: ["categories"],
+    queryFn: () => api.listCategories({}),
+  });
+  const [categoryIds, setCategoryIds] = useState<string[]>([]);
+  // Draft image generation (「画像を生成」 next to the element
+  // specification): runs before the profile exists; the ready
+  // preview is registered as the representative image on save.
+  // Saving / switching without generating saves the profile
+  // imageless — the warnings below say so. The state is server-side,
+  // so leaving and returning restores generating/ready/failed.
+  const draftImageQuery = useQuery({
+    queryKey: ["draft-image"],
+    queryFn: () => api.getDraftImageGeneration({}),
+    refetchInterval: (query) =>
+      query.state.data?.draft?.status === "generating" ? 3000 : false,
+  });
+  const draftImage = draftImageQuery.data?.draft ?? null;
+  const draftGenerating = draftImage?.status === "generating";
+  const draftReady = draftImage?.status === "ready";
+  const elementsFilled = elementsFilledOf(form.elements);
+  const draftStale =
+    draftReady && !elementsEqual(form.elements, draftImage.elements);
+  const draftGenMut = useMutation({
+    mutationFn: async () =>
+      await api.startDraftImageGeneration({
+        elements: form.elements,
+        name: form.name.trim() || undefined,
+      }),
+    onSuccess: () => {
+      setSaveError("");
+      void queryClient.invalidateQueries({ queryKey: ["draft-image"] });
+    },
+    onError: (e) =>
+      setSaveError(
+        e instanceof Error ? e.message : "画像生成を開始できませんでした。",
+      ),
+  });
+  const draftDiscardMut = useMutation({
+    mutationFn: async () => await api.discardDraftImageGeneration({}),
+    onSuccess: () => {
+      setSaveError("");
+      void queryClient.invalidateQueries({ queryKey: ["draft-image"] });
+    },
+    onError: (e) =>
+      setSaveError(
+        e instanceof Error ? e.message : "プレビュー画像の破棄に失敗しました。",
+      ),
+  });
+  // Unsaved create-form draft, persisted server-side like the edit
+  // draft: leaving the screen (or a reload while draft generation
+  // completes) restores the input, elements included. The selected
+  // upload file itself is not persisted.
+  const createDraftQuery = useQuery({
+    queryKey: ["create-draft"],
+    queryFn: () => api.getCreateDraft({}),
+    staleTime: Infinity,
+  });
+  const createDraftRestoredRef = useRef(false);
+  const createSavedRef = useRef(false);
+  const lastPersistedCreateDraftRef = useRef<string | null | undefined>(
+    undefined,
+  );
+  useEffect(() => {
+    if (createDraftRestoredRef.current || createDraftQuery.isPending)
+      return;
+    createDraftRestoredRef.current = true;
+    const raw = createDraftQuery.data?.draft;
+    if (!raw) return;
+    try {
+      const draft = JSON.parse(raw) as {
+        v: 1;
+        form: FormState;
+        imageMode: "upload" | "url" | "elements" | "none";
+        imageTab: "upload" | "elements";
+        imageUrl: string;
+        categoryIds: string[];
+        syncOverride: boolean | null;
+        showOptional: boolean;
+        previewGroup?: string | null;
+        previewSnapshot?: string | null;
+      };
+      if (draft?.v !== 1 || !draft.form) return;
+      setForm({
+        ...emptyForm(),
+        ...draft.form,
+        elements: normalizeElements(draft.form.elements),
+      });
+      setImageTab(draft.imageTab === "elements" ? "elements" : "upload");
+      setImageMode(
+        draft.imageMode === "elements" || draft.imageMode === "url"
+          ? draft.imageMode
+          : "none",
+      );
+      setImageUrl(draft.imageUrl ?? "");
+      setCategoryIds(draft.categoryIds ?? []);
+      setSyncOverride(draft.syncOverride ?? null);
+      setShowOptional(!!draft.showOptional);
+      preview.restore(
+        draft.previewGroup ?? null,
+        draft.previewSnapshot ?? null,
+      );
+      lastPersistedCreateDraftRef.current = raw;
+    } catch {
+      // A broken draft is ignored; the empty form loads as usual.
+    }
+  }, [createDraftQuery.isPending, createDraftQuery.data]);
+  useEffect(() => {
+    if (!createDraftRestoredRef.current || createSavedRef.current)
+      return;
+    const draft = {
+      v: 1 as const,
+      form,
+      imageMode,
+      imageTab,
+      imageUrl,
+      categoryIds,
+      syncOverride,
+      showOptional,
+      previewGroup: preview.group,
+      previewSnapshot: preview.snapshot,
+    };
+    const empty = {
+      v: 1 as const,
+      form: emptyForm(),
+      imageMode: "none" as const,
+      imageTab: "upload" as const,
+      imageUrl: "",
+      categoryIds: [] as string[],
+      syncOverride: null,
+      showOptional: false,
+      previewGroup: null,
+      previewSnapshot: null,
+    };
+    const target =
+      JSON.stringify(draft) === JSON.stringify(empty)
+        ? null
+        : JSON.stringify(draft);
+    if (target === lastPersistedCreateDraftRef.current) return;
+    const t = setTimeout(() => {
+      if (createSavedRef.current) return;
+      if (target === lastPersistedCreateDraftRef.current) return;
+      void api
+        .saveCreateDraft({ draft: target })
+        .then(() => {
+          lastPersistedCreateDraftRef.current = target;
+        })
+        .catch(() => undefined);
+    }, 700);
+    return () => clearTimeout(t);
+  }, [form, imageMode, imageTab, imageUrl, categoryIds, syncOverride, showOptional, preview.group, preview.snapshot]);
+  const resetCreateForm = () => {
+    setForm(emptyForm());
+    setImageMode("none");
+    setImageTab("upload");
+    setPendingUpload(null);
+    setImageUrl("");
+    setCategoryIds([]);
+    setSyncOverride(null);
+    setShowOptional(false);
+    setNameError("");
+    setSaveError("");
+    lastPersistedCreateDraftRef.current = null;
+    void api.saveCreateDraft({ draft: null }).catch(() => undefined);
+    if (preview.group) void preview.discard();
+    if (draftImage) draftDiscardMut.mutate();
+  };
+  // 画像指定の相互排他: 画像URL（参考資料）入力中はアップロードと
+  // 見た目の指定を非活性にし、アップロード選択中・見た目の指定入力中は
+  // 画像URL欄を非活性にする（ProfileFormFields 側で判定）。排他判定は
+  // タブの選択ではなく実際に値があるかで行うため、見た目の指定タブ表示中
+  // でも選択済みファイルがあれば画像URL欄は非活性のままになる。
+  const imageUrlSpecified = imageUrl.trim().length > 0;
+  const uploadSelected = !!pendingUpload;
 
   // CR-10: live theme-color acquisition while creating. When a base
   // image is chosen (upload preview or a readable URL), its dominant
   // color becomes the theme color (auto) so the user can confirm it in
-  // the テーマカラー section before saving; without an image, the color
+  // the カードの色 section before saving; without an image, the color
   // is inferred from the appearance elements. A manual pick is never
   // touched by either path.
   const themeSourceRef = useRef(form.themeColorSource);
   themeSourceRef.current = form.themeColorSource;
   useEffect(() => {
     const src =
-      pendingUpload?.preview ||
-      (imageMode === "url" && imageUrl.trim() ? imageUrl.trim() : null);
+      imageMode === "upload"
+        ? (pendingUpload?.preview ?? null)
+        : imageMode === "url" && imageUrl.trim()
+          ? imageUrl.trim()
+          : imageMode === "elements" && draftReady
+            ? (draftImage?.url ?? null)
+            : null;
     if (!src) return;
     let cancelled = false;
     void extractDominantColor(src).then((hex) => {
@@ -3523,9 +6016,9 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
     return () => {
       cancelled = true;
     };
-  }, [pendingUpload?.preview, imageMode, imageUrl]);
+  }, [pendingUpload?.preview, imageMode, imageUrl, draftReady, draftImage?.url]);
   useEffect(() => {
-    if (pendingUpload || (imageMode === "url" && imageUrl.trim())) return;
+    if ((imageMode === "upload" && pendingUpload) || (imageMode === "url" && imageUrl.trim()) || (imageMode === "elements" && draftReady)) return;
     if (themeSourceRef.current === "manual") return;
     const derived = deriveThemeColorFromElements(form.elements);
     setForm((prev) => {
@@ -3536,9 +6029,15 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
         return prev;
       return { ...prev, themeColor: next, themeColorSource: nextSource };
     });
-  }, [form.elements, imageMode, pendingUpload, imageUrl]);
+  }, [form.elements, imageMode, pendingUpload, imageUrl, draftReady]);
 
-  async function save(switchAfter: boolean) {
+  // 自動生成プレビュー方式: save only saves (no auto-generation is
+  // started, no switch request — switch issuance lives on the list
+  // cards). If an auto-generation preview exists, saving adopts its
+  // completed items into the new profile; items still generating or
+  // failed are not applied, and the preview group is handed to the
+  // edit screen's draft so they can be adopted by a later save there.
+  async function save() {
     if (!form.name.trim()) {
       setNameError("名前は必須です。");
       return;
@@ -3547,10 +6046,25 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
       setSaveError("画像URLの形式が正しくありません。");
       return;
     }
+    if (draftGenerating) {
+      setSaveError(
+        "画像を生成中です。完了を待つか、生成を中止してから保存してください。",
+      );
+      return;
+    }
+    // Saving never generates an image: with element specification
+    // but no ready draft preview, the profile is saved imageless
+    // (the warnings on this screen say so beforehand).
     setSaving(true);
     setSaveError("");
     try {
-      const effectiveImageMode = imageMode === "url" && !imageUrl.trim() ? "none" : imageMode;
+      const registerDraftImage = imageMode === "elements" && draftReady;
+      const effectiveImageMode =
+        imageMode === "url" && !imageUrl.trim()
+          ? "none"
+          : imageMode === "elements" && !elementsFilled && !registerDraftImage
+            ? "none"
+            : imageMode;
       const data = formToData({
         ...form,
         imageBaseType:
@@ -3566,8 +6080,13 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
       let themeCandidate: string | null = null;
       if (form.themeColorSource !== "manual") {
         const srcForColor =
-          pendingUpload?.preview ||
-          (effectiveImageMode === "url" ? imageUrl.trim() : "");
+          effectiveImageMode === "upload"
+            ? (pendingUpload?.preview ?? "")
+            : effectiveImageMode === "url"
+              ? imageUrl.trim()
+              : registerDraftImage
+                ? (draftImage?.url ?? "")
+                : "";
         if (srcForColor) {
           themeCandidate = await extractDominantColor(srcForColor);
           if (themeCandidate) {
@@ -3578,13 +6097,13 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
       }
       // Initial preparation hints: server will recompute, but set greeting pending
       data.preparation = {
-        image: effectiveImageMode === "elements" ? "pending" : effectiveImageMode === "none" ? "none" : "done",
+        image: effectiveImageMode === "none" || (effectiveImageMode === "elements" && !registerDraftImage) ? "none" : "done",
         link_summary: form.bgLinks.some((l) => l.trim()) ? "pending" : "none",
         greeting: "pending",
         video: form.bgVideoUrls.some((l) => l.trim()) ? "pending" : "none",
         status: "preparing",
       };
-      const created = await api.createProfile({ name: form.name.trim(), data, favorite: form.favorite, sync_to_chara_chat: syncChecked });
+      const created = await api.createProfile({ name: form.name.trim(), data, favorite: form.favorite, sync_to_chara_chat: syncChecked, category_ids: categoryIds, register_draft_image: registerDraftImage });
       const id = created.id;
       if (effectiveImageMode === "upload" && pendingUpload) {
         await api.uploadImage({
@@ -3604,32 +6123,30 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
           theme_color_candidate: themeCandidate,
         });
       }
-      if (effectiveImageMode === "elements") {
-        await api.createGenerationRequest({
-          profile_id: id,
-          kind: "image_generation",
-          payload: JSON.stringify({
-            name: form.name.trim(),
-            elements: form.elements,
-            note: "要素指定からオリジナル画像を生成してください",
-          }),
-        });
+      // 自動生成プレビュー方式: neither this save nor createProfile
+      // queues link_summary / trial_conversation / flavor_examples /
+      // video_transcript. A preview made with 「自動生成」 is adopted
+      // here, after the image registration and before the chara-chat
+      // sync queueing, so the reflection carries the adopted content.
+      // An adoption failure does not undo the creation: the preview
+      // group is handed to the edit screen (below), where saving
+      // again adopts it.
+      let previewRemaining = false;
+      if (preview.group) {
+        try {
+          const applied = await preview.applyAndSettle(id);
+          previewRemaining = (applied?.remaining ?? []).some(
+            (r) => r.status === "pending" || r.status === "processing",
+          );
+        } catch {
+          previewRemaining = true;
+        }
       }
-      // D-5: the link_summary and trial_conversation requests are no
-      // longer queued from here — createProfile's server-side
-      // preparation guarantee (D-1) queues exactly one of each during
-      // creation, from the saved profile, so no creation path can
-      // miss them. (The server-side trial note is the wording this
-      // form used to send, kept verbatim as a server constant.)
       // R-4 (CR-24): createProfile only stores the sync preference —
-      // the chara_chat_sync request is queued HERE, after every other
-      // follow-up step (image registration and the image_generation
-      // request; the link_summary / trial_conversation requests are
-      // queued server-side during createProfile itself, D-1/D-5) has
-      // completed, so the reflection carries the finished profile. A
-      // failure of this call does not fail the creation; the sync
-      // simply stays unqueued (charaSyncQueued stays false).
-      let charaSyncQueued = false;
+      // the chara_chat_sync request is queued HERE, after the image
+      // registration follow-up step has completed. A failure of this
+      // call does not fail the creation; the sync simply stays
+      // unqueued.
       if (syncChecked) {
         try {
           await api.createGenerationRequest({
@@ -3637,16 +6154,38 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
             kind: "chara_chat_sync",
             payload: "{}",
           });
-          charaSyncQueued = true;
         } catch {
-          charaSyncQueued = false;
+          // Best-effort: creation stands without the sync queue.
         }
       }
-      void charaSyncQueued;
-      if (switchAfter) {
-        await api.requestSwitch({ profile_id: id });
+      if (previewRemaining && preview.group) {
+        // Hand the still-generating preview to the edit screen: its
+        // draft carries the group, so the preview shows there and a
+        // later save adopts the completed items.
+        const editDraft = {
+          v: 1 as const,
+          form,
+          baselineFormJson: JSON.stringify(form),
+          categoryIds,
+          baselineCategoryIds: categoryIds,
+          syncOverride,
+          memoryChoice: "keep" as const,
+          previewGroup: preview.group,
+          previewSnapshot: preview.snapshot,
+        };
+        await api
+          .saveEditDraft({
+            profile_id: id,
+            draft: JSON.stringify(editDraft),
+          })
+          .catch(() => undefined);
       }
+      createSavedRef.current = true;
+      lastPersistedCreateDraftRef.current = null;
+      queryClient.setQueryData(["create-draft"], { draft: null });
+      void api.saveCreateDraft({ draft: null }).catch(() => undefined);
       void queryClient.invalidateQueries({ queryKey: ["profiles"] });
+      void queryClient.invalidateQueries({ queryKey: ["draft-image"] });
       navigate({ kind: "detail", id });
     } catch (e) {
       setSaveError(
@@ -3657,155 +6196,190 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
     }
   }
 
-  const inputCls = "w-full rounded-lg px-3 py-2 text-sm";
-  const inputStyle = { background: "var(--surface)", border: "1px solid var(--border)" };
-
-  // Live preview data
-  const previewSrc = pendingUpload?.preview || (imageUrl.trim() ? imageUrl.trim() : null);
-
   return (
     <div>
       <div className="flex items-center gap-2">
         <button type="button" aria-label="一覧に戻る" className="rounded-lg px-3 py-2 text-sm" style={{ border: "1px solid var(--border)" }} onClick={() => navigate({ kind: "list" })}>← 一覧</button>
         <h2 className="font-display text-xl font-bold">新しいアバターを作成</h2>
       </div>
-      <p className="mt-2 text-sm" style={{ color: "var(--dim)" }}>最短経路: ①名前 ②参考URL（背景） ③ベース画像（アップロード/URL）— この3つだけで保存できます。保存すると挨拶文と参考リンク要約が自動で準備され、詳細画面で「準備中 → 利用可能」のステータスとプレビューが見られます。</p>
+      <p className="mt-2 text-sm" style={{ color: "var(--dim)" }}>名前だけ必須です。入力内容は自動で下書き保存されます。口調・特徴は「自動生成」でプレビューを作り、保存で採用できます。</p>
+      <div className="mt-2">
+        <button type="button" aria-label="入力を消す" className="rounded-lg px-3 py-1.5 text-xs font-bold" style={{ border: "1.5px solid var(--border)", background: "var(--surface-alt)" }} onClick={resetCreateForm}>入力を消す</button>
+      </div>
       <p className="mt-3 rounded-xl p-3 text-xs leading-relaxed" style={{ background: "var(--surface-alt)", color: "var(--dim)" }}>{IMAGE_NOTICE}</p>
 
-      {/* Preview strip — CR-10: bordered with the (live-acquired) theme color */}
-      <section aria-label="作成プレビュー" className="mt-4 rounded-2xl p-3" style={{ background: `color-mix(in srgb, ${form.themeColor} 5%, var(--surface))`, border: `2px solid ${form.themeColor}` }}>
-        <h3 className="font-display text-base font-bold">プレビュー</h3>
-        <div className="mt-2 flex items-start gap-3">
-          {previewSrc ? (
-            <img src={previewSrc} alt="作成中のアバター画像プレビュー" className="h-24 w-24 shrink-0 rounded-xl object-contain" style={{ background: "var(--surface-alt)", border: `1.5px solid ${form.themeColor}` }} />
-          ) : imageMode === "elements" ? (
-            <div className="flex h-24 w-24 shrink-0 items-center justify-center rounded-xl text-xs text-center p-2" style={{ background: "var(--surface-alt)", color: "var(--dim)" }}>要素指定<br/>保存後に生成を依頼します</div>
-          ) : (
-            <div className="flex h-24 w-24 shrink-0 flex-col items-center justify-center rounded-xl" style={{ background: "var(--surface-alt)", color: "var(--accent)", border: `1.5px solid ${form.themeColor}` }}><span className="text-2xl">{form.name.slice(0,1) || "?"}</span><span className="text-[10px]" style={{ color: "var(--dim)" }}>画像未設定</span></div>
-          )}
-          <div className="min-w-0 flex-1">
-            <p className="font-bold break-all">{form.name || "（名前未入力）"}</p>
-            <p className="text-sm" style={{ color: "var(--dim)" }}>{form.summary || "要約未設定"}</p>
-            <p className="mt-1 flex flex-wrap items-center gap-2 text-sm">
-              <span aria-hidden="true" className="inline-block h-4 w-4 rounded" style={{ background: form.themeColor, border: "1px solid var(--border)" }} />
-              テーマカラー: {form.themeColor}
-              <ThemeSourceBadge source={form.themeColorSource} />
-            </p>
-            {form.userRelationship.trim() && <p className="mt-1 text-sm">私の扱い: {form.userRelationship.trim()}</p>}
-            {form.portrayalFocus.trim() && <p className="mt-1 text-sm">演じる姿・状況: {form.portrayalFocus.trim()}</p>}
-            <p className="mt-1 text-sm">フレーバーの量（一括・既定）: {form.flavorLevel}/5（{FLAVOR_LEVEL_DESCRIPTIONS[form.flavorLevel] ?? ""}）／ 項目: {form.flavorTraits.filter((t) => t.label.trim()).length}件</p>
-            {(() => {
-              const enabledTraits = form.flavorTraits.filter((t) => t.enabled && t.label.trim());
-              if (enabledTraits.length === 0) return null;
-              return (
-                <ul className="mt-1 space-y-2 text-sm">
-                  {enabledTraits.map((t, idx) => {
-                    const examples = t.examples.map((e) => e.trim()).filter(Boolean);
-                    const eff = effectiveFlavorFrequency(t, form.flavorLevel);
-                    const differs = flavorFrequencyIsCustom(t, form.flavorLevel);
-                    return (
-                      <li key={t.id || idx} className="rounded-lg p-2" style={{ background: differs ? "color-mix(in srgb, var(--gold) 8%, var(--surface-alt))" : "var(--surface-alt)", border: differs ? "1.5px solid var(--gold)" : "1px solid transparent" }}>
-                        <span className="flex flex-wrap items-center gap-2">
-                          <span className="font-semibold">{t.label}</span>
-                          <SpeechSourceBadge source={t.source} hasValue />
-                          <FlavorEffectiveBadge trait={t} globalLevel={form.flavorLevel} />
-                          {eff === 0 && <span className="text-xs font-bold" style={{ color: "var(--accent)" }}>この項目は出ません</span>}
-                          {traitNeedsAutoExamples(t) && <AutoExamplesPendingBadge />}
-                          {t.scenes.length > 0 && (
-                            <span className="text-xs" style={{ color: "var(--dim)" }}>
-                              場面: {t.scenes.join("・")}
-                            </span>
-                          )}
-                        </span>
-                        {examples.length > 0 && (
-                          <span className="mt-0.5 block">
-                            フレーバーの例: 「{examples[0]}」
-                            {examples.length > 1 && (
-                              <span style={{ color: "var(--dim)" }}>（ほか{examples.length - 1}件）</span>
-                            )}
-                          </span>
-                        )}
-                        {traitNeedsAutoExamples(t) && (
-                          <span className="mt-0.5 block text-xs" style={{ color: "var(--dim)" }}>
-                            例文は自動作成待ちです（保存時にチャット側へ依頼されます）
-                          </span>
-                        )}
-                      </li>
-                    );
-                  })}
-                </ul>
-              );
-            })()}
-            <p className="mt-1 text-sm rounded-lg p-2" style={{ background: "var(--surface-alt)" }}>挨拶文: 準備中（保存後に自動生成を依頼します）</p>
-            <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>ステータス: 保存前 — 保存後に「準備中（画像・参考リンク要約・挨拶文{form.bgVideoUrls.some((l) => l.trim()) ? "・参考動画" : ""}）」と表示され、全て揃うと「利用可能」になります</p>
-          </div>
-        </div>
-      </section>
-
       <div className="mt-4 space-y-6">
-        {/* Image base - required section center */}
-        <fieldset className="space-y-3 rounded-xl p-3" style={{ border: "2px solid var(--teal)", background: "var(--surface)" }}>
-          <legend className="font-display px-1 text-base font-bold">画像のベース（必須セクション）</legend>
-          <p className="text-xs" style={{ color: "var(--dim)" }}>ベース画像をアップロードするかURLで渡すのが基本です。要素指定も選べますが必須ではありません。</p>
-          <div className="flex flex-wrap gap-2" role="group" aria-label="画像のベースの種類">
-            {([["upload", "画像指定（アップロード）"], ["url", "画像指定（URL）"], ["elements", "要素指定"], ["none", "画像なしで保存"]] as const).map(([mode, label]) => (
-              <button key={mode} type="button" aria-label={label} aria-pressed={imageMode === mode} className="rounded-full px-3 py-2 text-sm font-semibold" style={{ background: imageMode === mode ? "var(--accent)" : "var(--surface)", color: imageMode === mode ? "var(--accent-ink)" : "var(--text)", border: "1px solid var(--border)" }} onClick={() => setImageMode(mode)}>{label}</button>
-            ))}
-          </div>
-          {imageMode === "upload" && (
-            <div>
-              <span className="text-sm font-semibold">画像ファイル（PNG/JPG/WebP・10MBまで）</span>
-              <div className="mt-2 flex flex-wrap items-center gap-3">
-                <label htmlFor="c-upload" className={uploadButtonClass} style={{ background: "var(--accent)", color: "var(--accent-ink)", border: "1.5px solid var(--accent)" }}>
-                  <UploadIcon />
-                  画像をアップロード
-                </label>
-                <input id="c-upload" type="file" accept="image/png,image/jpeg,image/webp" aria-label="画像ファイルをアップロード" className="sr-only" onChange={async (e) => { const file = e.target.files?.[0]; if (!file) return; const { dataBase64, mimeType } = await fileToBase64(file); if (mimeType !== "image/png" && mimeType !== "image/jpeg" && mimeType !== "image/webp") { setSaveError("対応形式は PNG / JPG / WebP です。"); return; } setPendingUpload({ dataBase64, mimeType, preview: URL.createObjectURL(file) }); }} />
-                <span className="text-sm" style={{ color: "var(--dim)" }}>{pendingUpload ? "画像を選択済みです" : "まだ画像が選択されていません"}</span>
-              </div>
-              {pendingUpload && <img src={pendingUpload.preview} alt="アップロード予定の画像プレビュー" className="mt-2 h-32 w-32 rounded-xl object-contain" style={{ background: "var(--surface-alt)" }} />}
-            </div>
-          )}
-          {imageMode === "url" && (
-            <div>
-              <label htmlFor="c-imgurl" className="text-sm font-semibold">画像のURL（ベース画像）</label>
-              <input id="c-imgurl" {...FIELDS.addImageByUrl.url} className={inputCls} style={inputStyle} value={imageUrl} placeholder="https://…（ベース画像のURL）" onChange={(e) => setImageUrl(e.target.value)} />
-              {imageUrl.trim() && <img src={imageUrl.trim()} alt="URL指定の画像プレビュー" className="mt-2 h-32 w-32 rounded-xl object-contain" style={{ background: "var(--surface-alt)" }} onError={(e) => { (e.target as HTMLImageElement).style.display = "none"; }} />}
-              <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>空のまま保存すると画像なしとして扱います。</p>
-            </div>
-          )}
-          {imageMode === "elements" && (
+        <ProfileFormFields
+          form={form}
+          setForm={setForm}
+          showOptional={showOptional}
+          onToggleOptional={() => setShowOptional(!showOptional)}
+          hasImage={imageMode === "upload" || imageMode === "url"}
+          imageUrl={imageUrl}
+          uploadSelected={uploadSelected}
+          imageTab={imageTab}
+          onImageTabChange={(tab) => {
+            setImageTab(tab);
+            setImageMode(tab === "elements" ? "elements" : pendingUpload ? "upload" : "none");
+          }}
+          elementsNote="「画像を生成」で画像を作ってプレビュー表示します。保存すると代表画像になります。保存だけでは作られません。"
+          elementsChanged={imageMode === "elements" && elementsFilled && !draftReady && !draftGenerating}
+          elementsChangedNote="⚠ 画像はまだ作られていません。このまま保存すると画像なしで保存されます。作る場合は下の「画像を生成」を押してください。"
+          elementsSlot={
+            <ImageGenerationPanel
+              status={draftImage?.status ?? null}
+              previewUrl={draftImage?.url ?? null}
+              error={draftImage?.error ?? null}
+              elementsFilled={elementsFilled}
+              description="この指定で画像を作り、プレビュー表示します。保存すると代表画像になります。"
+              readyNote="生成プレビュー（保存すると代表画像になります）"
+              staleWarning={
+                draftStale
+                  ? "⚠ 見た目の指定が変わっています。プレビューは変更前の指定で作られた画像で、このまま保存すると代表画像になります。作り直す場合は「画像を生成」を押してください。"
+                  : null
+              }
+              generatingNote="生成中です（数十秒かかる場合があります）。完了するとプレビューが表示されます。生成が終わるまで保存できません。"
+              generatePending={draftGenMut.isPending}
+              onGenerate={() => draftGenMut.mutate()}
+              onDiscard={() => draftDiscardMut.mutate()}
+              discardPending={draftDiscardMut.isPending}
+              previewAlt="生成した画像のプレビュー"
+            />
+          }
+          onImageUrlChange={(v) => {
+            setImageUrl(v);
+            if (v.trim()) setImageMode("url");
+            else if (imageMode === "url")
+              setImageMode(imageTab === "elements" ? "elements" : pendingUpload ? "upload" : "none");
+          }}
+          appearanceSlot={
             <div className="space-y-3">
-              <p className="text-sm" style={{ color: "var(--dim)" }}>要素指定は下の「見た目の要素指定」で入力してください（通常表示になっています）。保存後にこの要素で画像生成を自動で依頼します。</p>
+              <div>
+                <span className="text-sm font-semibold">画像ファイル（PNG/JPG/WebP・10MBまで）</span>
+                <div className="mt-2 flex flex-wrap items-center gap-3">
+                  <label htmlFor="c-upload" aria-disabled={imageUrlSpecified} className={`${uploadButtonClass} ${imageUrlSpecified ? "cursor-not-allowed opacity-50" : ""}`} style={{ background: "var(--accent)", color: "var(--accent-ink)", border: "1.5px solid var(--accent)" }}>
+                    <UploadIcon />
+                    画像ファイルを選ぶ
+                  </label>
+                  <input id="c-upload" type="file" accept="image/png,image/jpeg,image/webp" aria-label="画像ファイルをアップロード" className="sr-only" disabled={imageUrlSpecified} onChange={async (e) => { const file = e.target.files?.[0]; e.target.value = ""; if (!file) return; const { dataBase64, mimeType } = await fileToBase64(file); if (mimeType !== "image/png" && mimeType !== "image/jpeg" && mimeType !== "image/webp") { setSaveError("対応形式は PNG / JPG / WebP です。"); return; } setPendingUpload({ dataBase64, mimeType, preview: URL.createObjectURL(file) }); setImageMode("upload"); }} />
+                  <span className="text-sm" style={{ color: "var(--dim)" }}>{uploadSelected ? "選択済みです（保存時に登録）" : imageUrlSpecified ? "画像URLを指定しているため使えません" : "まだ選ばれていません"}</span>
+                  {uploadSelected && (
+                    <button type="button" aria-label="アップロードする画像の選択を取り消す" className="rounded-lg px-3 py-1.5 text-xs font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98]" style={{ border: "1.5px solid var(--border)", background: "var(--surface-alt)" }} onClick={() => { setPendingUpload(null); setImageMode("none"); }}>選択を取り消す</button>
+                  )}
+                </div>
+                {uploadSelected && pendingUpload && <img src={pendingUpload.preview} alt="アップロードする画像のプレビュー" className="mt-2 h-32 w-32 rounded-xl object-contain" style={{ background: "var(--surface-alt)" }} />}
+              </div>
+              {!uploadSelected && !imageUrlSpecified && (
+                <p className="text-sm" style={{ color: "var(--dim)" }}>画像なしでも保存できます。あとから詳細で追加できます。</p>
+              )}
             </div>
-          )}
-          {imageMode === "none" && <p className="text-sm" style={{ color: "var(--dim)" }}>画像欄は「未設定」で保存し、あとから詳細画面で設定できます。この場合、画像は準備完了条件から外れます（image=none）。</p>}
-        </fieldset>
-
-        <ProfileFormFields form={form} setForm={setForm} showOptional={showOptional} onToggleOptional={() => setShowOptional(!showOptional)} elementsCollapsed={imageMode !== "elements"} hasImage={imageMode === "upload" || imageMode === "url"} />
+          }
+          categorySlot={
+            <div className="space-y-2">
+              <p className="text-sm font-semibold">カテゴリ（任意）</p>
+              {categoriesQuery.isPending ? (
+                <p className="text-sm" style={{ color: "var(--dim)" }}>読み込み中…</p>
+              ) : (
+                <CategoryTreeCheckboxes
+                  categories={categoriesQuery.data?.categories ?? []}
+                  selected={categoryIds}
+                  onChange={setCategoryIds}
+                />
+              )}
+              {(categoriesQuery.data?.categories ?? []).length > 0 && (
+                <p className="text-xs" style={{ color: "var(--dim)" }}>
+                  子カテゴリを選ぶと親は選べません。カテゴリの作成・変更は、一覧の「カテゴリ管理」から行えます。
+                </p>
+              )}
+            </div>
+          }
+          optionsSlot={
+            <CharaChatSyncField
+              status={charaStatus.data}
+              checked={syncChecked}
+              onChange={(v) => setSyncOverride(v)}
+            />
+          }
+          afterCharacterSlot={
+            <AutoGenerationPanel
+              onRun={() =>
+                void preview.start(
+                  null,
+                  form.name.trim(),
+                  formToData(form),
+                  JSON.stringify(form),
+                )
+              }
+              running={false}
+              starting={preview.starting}
+              disabled={saving || !form.name.trim()}
+              notGeneratedLabels={
+                preview.requests.length > 0
+                  ? []
+                  : [
+                      ...(form.bgLinks.some((l) => l.trim())
+                        ? ["参考資料の要約"]
+                        : []),
+                      ...(form.bgText.trim() ||
+                      form.bgLinks.some((l) => l.trim())
+                        ? ["挨拶文・口調・フレーバー"]
+                        : []),
+                      ...(form.flavorTraits.some((t) =>
+                        traitNeedsAutoExamples(t),
+                      )
+                        ? ["フレーバー例文"]
+                        : []),
+                      ...(form.bgVideoUrls.some((l) => l.trim())
+                        ? ["参考動画の取り込み"]
+                        : []),
+                    ]
+              }
+              failedItems={[]}
+              note="押しても保存されず、アバターもカードも作られません。手で直した項目は上書きされません。名前が未入力の間は押せません。"
+              preview={preview}
+              previewStaleInput={
+                !!preview.snapshot &&
+                preview.snapshot !== JSON.stringify(form)
+              }
+              manualSpeechKeys={manualSpeechKeysOf(form)}
+              manualFlavorLabels={manualFlavorLabelsOf(form)}
+            />
+          }
+        />
         {nameError && <p className="text-sm" style={{ color: "var(--accent)" }}>{nameError}</p>}
-
 
         {/* Confirmation summary */}
         <section aria-label="確認" className="space-y-2 rounded-xl p-4 text-sm" style={{ background: "var(--surface)", border: "1px solid var(--border)" }}>
           <h3 className="font-display text-base font-bold">確認</h3>
-          <p>名前: {form.name || "（未入力）"} ／ 参考リンク: {form.bgLinks.filter((l) => l.trim()).length}件 ／ 参考動画: {form.bgVideoUrls.filter((l) => l.trim()).length}件 ／ 画像: {imageMode === "upload" ? (pendingUpload ? "アップロード済み" : "未選択") : imageMode === "url" ? (imageUrl ? `URL: ${imageUrl}` : "URL未入力（画像なし扱い）") : imageMode === "elements" ? "要素指定" : "画像なし"}</p>
-          <p className="text-xs" style={{ color: "var(--dim)" }}>保存時に自動で積まれるリクエスト: 挨拶文（常時）{form.bgLinks.some((l) => l.trim()) ? "、参考リンク要約" : ""}{form.bgVideoUrls.some((l) => l.trim()) ? "、参考動画の文字起こし" : ""}{imageMode === "elements" ? "、画像生成" : ""}{syncChecked && charaStatus.data?.available ? "、キャラチャットへ反映" : ""}</p>
+          <p>名前: {form.name || "（未設定）"} ／ 短い説明: {form.summary || "未設定"} ／ 参考資料URL: {form.bgLinks.filter((l) => l.trim()).length}件 ／ 参考動画URL: {form.bgVideoUrls.filter((l) => l.trim()).length}件 ／ 画像: {imageMode === "upload" ? (pendingUpload ? "選択済み（保存時に登録）" : "未選択") : imageMode === "url" ? (imageUrl ? "URL指定済み" : "URL未入力（画像なし）") : imageMode === "elements" ? (draftReady ? "見た目の指定（プレビューあり。保存すると代表画像になります）" : draftGenerating ? "見た目の指定（画像を生成中）" : "見た目の指定（画像は未作成。このまま保存すると画像なし）") : "画像なし"}</p>
+          <p className="flex flex-wrap items-center gap-2">
+            <span
+              aria-hidden="true"
+              className="inline-block h-4 w-4 rounded"
+              style={{ background: form.themeColor, border: "1px solid var(--border)" }}
+            />
+            カードの色: {form.themeColor}
+            <ThemeSourceBadge source={form.themeColorSource} />
+            <span>／ フレーバーの頻度（全体）: {form.flavorLevel}/5（{FLAVOR_LEVEL_DESCRIPTIONS[form.flavorLevel] ?? ""}）／ フレーバー項目: {form.flavorTraits.filter((t) => t.label.trim()).length}件</span>
+          </p>
+          {form.userRelationship.trim() && <p>私との関係: {form.userRelationship.trim()}</p>}
+          {form.portrayalFocus.trim() && <p>演じる姿・状況: {form.portrayalFocus.trim()}</p>}
+          <p className="text-xs" style={{ color: "var(--dim)" }}>保存だけでは自動生成も画像生成も行われません。自動生成はキャラクター設定欄の下の「自動生成」（プレビュー表示、保存で採用）、画像生成は「見た目」の「画像を生成」から行います。{syncChecked && charaStatus.data?.available ? "キャラチャットへの反映は保存時に行われます。" : ""}</p>
+          <p className="text-xs" style={{ color: "var(--dim)" }}>自動生成していない項目は「未作成」と表示され、全て完了すると「準備完了」になります。</p>
         </section>
 
-        {/* CR-24: キャラチャットに反映する */}
-        <CharaChatSyncField
-          status={charaStatus.data}
-          checked={syncChecked}
-          onChange={(v) => setSyncOverride(v)}
-        />
-
+        {imageMode === "elements" && elementsFilled && !draftReady && !draftGenerating && (
+          <ElementsChangedNote text="⚠ 画像はまだ作られていません。このまま保存すると画像なしで保存されます。作る場合は「見た目」の「画像を生成」を押してください。" />
+        )}
+        {draftStale && imageMode === "elements" && (
+          <ElementsChangedNote text="⚠ 見た目の指定が変わっています。このまま保存すると、変更前の指定で作られたプレビュー画像が代表画像になります。" />
+        )}
         {saveError && <p className="text-sm" style={{ color: "var(--accent)" }}>{saveError}</p>}
         <div className="flex flex-wrap gap-2">
-          <button type="button" aria-label="保存する" className="rounded-lg px-5 py-2.5 text-sm font-bold text-white" style={{ background: "var(--accent)" }} disabled={saving} onClick={() => void save(false)}>{saving ? "保存中…" : "保存する（必須だけでも可）"}</button>
-          <button type="button" aria-label="保存してすぐ切り替える" className="rounded-lg px-4 py-2 text-sm font-bold" style={{ border: "2px solid var(--accent)", color: "var(--accent)" }} disabled={saving} onClick={() => void save(true)}>保存してすぐ切り替える</button>
+          <button type="button" aria-label="保存する" className="rounded-lg px-5 py-2.5 text-sm font-bold text-white" style={{ background: "var(--accent)" }} disabled={saving || draftGenerating} onClick={() => void save()}>{saving ? "保存中…" : draftGenerating ? "生成中は保存できません" : "保存する"}</button>
+          <button type="button" aria-label="一覧へ戻る" className="rounded-lg px-4 py-2 text-sm font-bold" style={{ border: "1.5px solid var(--border)", background: "var(--surface-alt)" }} onClick={() => navigate({ kind: "list" })}>一覧へ戻る</button>
         </div>
-        <p className="mt-2 text-xs" style={{ color: "var(--dim)" }}>保存すると、背景リンクの要約・参考動画の文字起こし・挨拶文の生成リクエストが自動で登録されます。実際の読み取りや生成はチャット側の処理です。リンクや文字起こしの読み取りは二段階が標準です：まず通常のテキスト取得で読み、読めなかったものは実ブラウザで開いて再取得します（全プロファイル共通）。リクエスト一覧に表示される案内文をチャットに貼ると処理が始まります（キャラチャットへの同期だけは自動で処理されます）。</p>
+        <p className="mt-2 text-xs" style={{ color: "var(--dim)" }}>保存後は編集画面へ移動します。切り替えは、一覧のカードから行えます。</p>
       </div>
     </div>
   );
@@ -3814,6 +6388,27 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
 // ---------------------------------------------------------------------------
 // Detail / edit view
 // ---------------------------------------------------------------------------
+
+// Unsaved edit-form draft, persisted server-side (getEditDraft /
+// saveEditDraft) so in-progress edits survive an iframe reload —
+// which can happen while an in-app image generation runs/completes
+// and invalidates queries. Without this, editing fields and then
+// pressing 「画像を生成」 lost the edits when the screen reloaded:
+// the generating state is server-side, but the form was memory-only.
+type EditDraft = {
+  v: 1;
+  form: FormState;
+  baselineFormJson: string;
+  categoryIds: string[];
+  baselineCategoryIds: string[];
+  syncOverride: boolean | null;
+  memoryChoice: "keep" | "reset" | "duplicate";
+  // 自動生成プレビュー方式: the unadopted preview group, so a reload
+  // during generation (or a create-screen save with items still
+  // generating) restores the preview on this screen.
+  previewGroup?: string | null;
+  previewSnapshot?: string | null;
+};
 
 function DetailView({
   id,
@@ -3826,12 +6421,28 @@ function DetailView({
   const detail = useQuery({
     queryKey: ["profile", id],
     queryFn: () => api.getProfile({ id }),
+    // In-app generation: poll while an image preview is generating
+    // or an auto-generation request is actually open, so
+    // completion/failure reflects on this screen on its own without
+    // leaving the edit screen. A merely 未生成 item (no open
+    // request) does not poll.
+    refetchInterval: (query) => {
+      const prof = query.state.data?.profile;
+      if (!prof) return false;
+      return prof.image_preview?.status === "generating" ||
+        (prof.open_auto_generation_kinds ?? []).length > 0
+        ? 3000
+        : false;
+    },
   });
   const profile = detail.data?.profile;
   const [form, setForm] = useState<FormState | null>(null);
   const [saveMsg, setSaveMsg] = useState("");
   const [greetingMsg, setGreetingMsg] = useState("");
   const [saveError, setSaveError] = useState("");
+  // 自動生成プレビュー方式: 「自動生成」は保存せずプレビューを作り、
+  // 保存で採用される。
+  const preview = useAutoGenerationPreview();
   const [confirmDelete, setConfirmDelete] = useState(false);
   // CR-04: phrase created by the action just taken (switch or apply).
   // CR-13: `origin` records which button created the phrase so it can be
@@ -3845,6 +6456,13 @@ function DetailView({
     origin: "save" | "switch";
   } | null>(null);
   const [urlInput, setUrlInput] = useState("");
+  // Unsaved-change tracking: the form snapshot as loaded (baseline) and
+  // the category selection (saved together with the profile body).
+  const [baselineFormJson, setBaselineFormJson] = useState<string | null>(null);
+  const [categoryIds, setCategoryIds] = useState<string[]>([]);
+  const [baselineCategoryIds, setBaselineCategoryIds] = useState<string[]>([]);
+  const categoryLoadedForRef = useRef<string | null>(null);
+  const [confirmBack, setConfirmBack] = useState(false);
   const [showOptionalDetail, setShowOptionalDetail] = useState(false);
   const [memoryChoice, setMemoryChoice] = useState<"keep" | "reset" | "duplicate">("keep");
   // CR-24: chara-chat auto-sync. The checkbox state follows, in order:
@@ -3864,10 +6482,262 @@ function DetailView({
   // CR-13: anchor for the phrase shown under the save buttons; used to
   // gently scroll it into view right after it appears.
   const savePhraseRef = useRef<HTMLDivElement | null>(null);
+  // Persisted unsaved-edit draft (see EditDraft above). Loaded once;
+  // the form initialization below waits for it so restored edits are
+  // in place from the first render of the form.
+  const draftQuery = useQuery({
+    queryKey: ["edit-draft", id],
+    queryFn: () => api.getEditDraft({ profile_id: id }),
+    staleTime: Infinity,
+  });
+  const draftRestoredRef = useRef(false);
+  const lastPersistedDraftRef = useRef<string | null | undefined>(undefined);
 
+  // updated_at of the profile version the form was loaded from, so
+  // an in-app auto-generation write-back landing while this screen
+  // is open can refresh an untouched form (below).
+  const formLoadedUpdatedAtRef = useRef<string | null>(null);
   useEffect(() => {
-    if (profile && form === null) setForm(formFromProfile(profile));
-  }, [profile, form]);
+    if (!profile || form !== null) return;
+    // Wait for the persisted draft so restored edits are present
+    // from the form's first render (a draft fetch error just means
+    // starting from the saved profile, as before).
+    if (draftQuery.isPending) return;
+    const fresh = formFromProfile(profile);
+    let loaded = fresh;
+    let baseline = fresh;
+    let restoredCategoryIds = profile.category_ids;
+    const rawDraft = draftQuery.data?.draft;
+    if (rawDraft && !draftRestoredRef.current) {
+      try {
+        const draft = JSON.parse(rawDraft) as EditDraft;
+        if (draft?.v === 1 && draft.form && draft.baselineFormJson) {
+          const draftBaseline = JSON.parse(
+            draft.baselineFormJson,
+          ) as FormState;
+          // Drafts persisted while the element key itself was 性別
+          // carry the alias key; normalize both sides so the value
+          // shows under 性別 (stored as 性別の印象) and comparisons
+          // stay apples-to-apples.
+          draft.form = {
+            ...draft.form,
+            elements: normalizeElements(draft.form.elements),
+          };
+          draftBaseline.elements = normalizeElements(
+            draftBaseline.elements,
+          );
+          // Apply only the fields the user actually changed onto the
+          // fresh profile: server-side updates that landed meanwhile
+          // (generated/adopted image, theme color, auto-filled
+          // fields) stay fresh, and the user's edits — including
+          // the element specification — come back exactly as typed.
+          loaded = { ...fresh };
+          for (const key of Object.keys(fresh) as (keyof FormState)[]) {
+            if (
+              JSON.stringify(draft.form[key]) !==
+              JSON.stringify(draftBaseline[key])
+            ) {
+              (loaded as Record<string, unknown>)[key] = draft.form[key];
+            }
+          }
+          baseline = { ...fresh };
+          // If generation already saved the edited elements, the
+          // fresh elements equal the draft's and the baseline is
+          // fresh too (no stale 見た目の指定が変わっています guidance);
+          // otherwise keep the draft baseline elements so the
+          // guidance still shows for the unsaved element edit.
+          if (
+            JSON.stringify(fresh.elements) !==
+            JSON.stringify(draft.form.elements)
+          ) {
+            baseline = { ...baseline, elements: draftBaseline.elements };
+          }
+          if (
+            !sameIdSet(draft.categoryIds, draft.baselineCategoryIds)
+          ) {
+            restoredCategoryIds = draft.categoryIds;
+          }
+          if (draft.syncOverride !== undefined)
+            setSyncOverride(draft.syncOverride);
+          if (draft.memoryChoice) setMemoryChoice(draft.memoryChoice);
+          preview.restore(
+            draft.previewGroup ?? null,
+            draft.previewSnapshot ?? null,
+          );
+        }
+      } catch {
+        // A broken draft is ignored; the saved profile loads as usual.
+      }
+    }
+    draftRestoredRef.current = true;
+    setForm(loaded);
+    setBaselineFormJson(JSON.stringify(baseline));
+    formLoadedUpdatedAtRef.current = profile.updated_at;
+    if (categoryLoadedForRef.current !== profile.id) {
+      categoryLoadedForRef.current = profile.id;
+      setCategoryIds(restoredCategoryIds);
+      setBaselineCategoryIds(profile.category_ids);
+    }
+  }, [profile, form, draftQuery.isPending, draftQuery.data]);
+
+  // A server-side write landing while the edit screen is open (in-app
+  // image generation start/completion, preview adoption, auto-filled
+  // 要約・挨拶文・口調・フレーバー) refetches the profile. That must
+  // never overwrite unsaved edits: an untouched form reloads whole
+  // (so auto-filled fields show up), while a form with unsaved edits
+  // merges only the fields the user has not touched — preview state
+  // and the representative image render from the profile itself, and
+  // e.g. the adopted image's theme color / image_ref fold into the
+  // form without disturbing typed input or the 未保存 indicator.
+  useEffect(() => {
+    if (!profile || form === null || baselineFormJson === null) return;
+    if (formLoadedUpdatedAtRef.current === profile.updated_at) return;
+    const baseline = parseBaselineForm(baselineFormJson);
+    if (!baseline) return;
+    const fresh = formFromProfile(profile);
+    const categoryDirtyNow =
+      !sameIdSet(categoryIds, baselineCategoryIds);
+    const syncDirtyNow = syncDirtyOf(
+      syncOverride,
+      profile,
+      charaStatus.data?.available,
+    );
+    if (
+      JSON.stringify(form) === baselineFormJson &&
+      !categoryDirtyNow &&
+      !syncDirtyNow &&
+      memoryChoice === "keep"
+    ) {
+      setForm(fresh);
+      setBaselineFormJson(JSON.stringify(fresh));
+      setCategoryIds(profile.category_ids);
+      setBaselineCategoryIds(profile.category_ids);
+      formLoadedUpdatedAtRef.current = profile.updated_at;
+      return;
+    }
+    const mergedForm = { ...form };
+    const mergedBaseline = { ...baseline };
+    let changed = false;
+    for (const key of Object.keys(form) as (keyof FormState)[]) {
+      if (
+        JSON.stringify(form[key]) === JSON.stringify(baseline[key]) &&
+        JSON.stringify(fresh[key]) !== JSON.stringify(baseline[key])
+      ) {
+        (mergedForm as Record<string, unknown>)[key] = fresh[key];
+        (mergedBaseline as Record<string, unknown>)[key] = fresh[key];
+        changed = true;
+      }
+    }
+    formLoadedUpdatedAtRef.current = profile.updated_at;
+    if (changed) {
+      setForm(mergedForm);
+      setBaselineFormJson(JSON.stringify(mergedBaseline));
+    }
+  }, [
+    profile,
+    form,
+    baselineFormJson,
+    categoryIds,
+    baselineCategoryIds,
+    syncOverride,
+    memoryChoice,
+    charaStatus.data,
+  ]);
+
+  // Draft persistence: while anything is unsaved (form fields other
+  // than elements, the element specification itself, categories,
+  // the sync toggle, the memory choice), keep the draft saved
+  // server-side (debounced); when everything is clean again, clear
+  // it. Generation/adoption/discard flush it immediately first, so
+  // a reload during those operations restores the edits.
+  const draftState = ():
+    | { kind: "skip" }
+    | { kind: "clean" }
+    | { kind: "dirty"; draft: string } => {
+    if (!profile || form === null || baselineFormJson === null)
+      return { kind: "skip" };
+    const baseline = parseBaselineForm(baselineFormJson);
+    if (!baseline) return { kind: "skip" };
+    const formDirtyNow = formDirtyOf(form, baseline, baselineFormJson);
+    const elementsChangedNow = elementsChangedOf(form, baseline);
+    const categoryDirtyNow =
+      !sameIdSet(categoryIds, baselineCategoryIds);
+    const syncDirtyNow = syncDirtyOf(
+      syncOverride,
+      profile,
+      charaStatus.data?.available,
+    );
+    if (
+      !formDirtyNow &&
+      !elementsChangedNow &&
+      !categoryDirtyNow &&
+      !syncDirtyNow &&
+      memoryChoice === "keep" &&
+      !preview.group
+    ) {
+      return { kind: "clean" };
+    }
+    const draft: EditDraft = {
+      v: 1,
+      form,
+      baselineFormJson,
+      categoryIds,
+      baselineCategoryIds,
+      syncOverride,
+      memoryChoice,
+      previewGroup: preview.group,
+      previewSnapshot: preview.snapshot,
+    };
+    return { kind: "dirty", draft: JSON.stringify(draft) };
+  };
+  const flushDraft = async () => {
+    const s = draftState();
+    if (s.kind !== "dirty") return;
+    if (s.draft === lastPersistedDraftRef.current) return;
+    try {
+      await api.saveEditDraft({ profile_id: id, draft: s.draft });
+      lastPersistedDraftRef.current = s.draft;
+    } catch {
+      // Best effort: the debounced persistence below retries.
+    }
+  };
+  const clearDraft = () => {
+    lastPersistedDraftRef.current = null;
+    queryClient.setQueryData(["edit-draft", id], { draft: null });
+    void api
+      .saveEditDraft({ profile_id: id, draft: null })
+      .catch(() => undefined);
+  };
+  useEffect(() => {
+    const s = draftState();
+    if (s.kind === "skip") return;
+    const target = s.kind === "dirty" ? s.draft : null;
+    if (target === lastPersistedDraftRef.current) return;
+    const t = setTimeout(() => {
+      if (target === lastPersistedDraftRef.current) return;
+      void api
+        .saveEditDraft({ profile_id: id, draft: target })
+        .then(() => {
+          lastPersistedDraftRef.current = target;
+        })
+        .catch(() => undefined);
+    }, 700);
+    return () => clearTimeout(t);
+    // draftState reads the same values listed here.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    profile,
+    form,
+    baselineFormJson,
+    categoryIds,
+    baselineCategoryIds,
+    syncOverride,
+    memoryChoice,
+    charaStatus.data,
+    preview.group,
+    preview.snapshot,
+    id,
+  ]);
 
   // CR-13: after a save-created phrase appears under the save buttons,
   // nudge the view so the phrase (and its copy button) is visible without
@@ -3892,6 +6762,14 @@ function DetailView({
     queryKey: ["gen-requests", id],
     queryFn: () =>
       api.listGenerationRequests({ profile_id: id, only_open: false, limit: 20 }),
+    // Poll while an in-app auto-generation request is open so its
+    // status （処理待ち→処理中→完了/失敗） updates in place.
+    refetchInterval: (query) =>
+      (query.state.data?.requests ?? []).some(
+        (r) => r.status === "pending" || r.status === "processing",
+      )
+        ? 3000
+        : false,
   });
   // CR-04: open switch requests for this profile, so their canned phrases
   // stay visible (and re-copyable) on the detail screen until closed.
@@ -3921,9 +6799,43 @@ function DetailView({
     void queryClient.invalidateQueries({ queryKey: ["gen-open"] });
   };
 
-  const saveMut = useMutation({
-    mutationFn: async (applyNow: boolean) => {
-      if (!form || !profile) throw new Error("フォームが準備できていません。");
+  // The save itself. Saving alone never starts auto-generation;
+  // if an auto-generation preview exists, saving adopts its
+  // completed items into the saved profile （自動生成プレビュー方式).
+  const performSave = async (applyNow: boolean) => {
+      const previewFailedKinds = preview.active
+        .filter((r) => r.status === "failed")
+        .map((r) => r.kind);
+      const previewHasCompleted = preview.active.some(
+        (r) => r.status === "completed",
+      );
+      // Adopt the preview into a just-saved profile. A failure keeps
+      // the preview group so saving again retries the adoption.
+      const adoptPreview = async (targetId: string) => {
+        if (!preview.group)
+          return {
+            appliedKinds: [] as AutoGenPreviewKind[],
+            remaining: [] as { kind: AutoGenPreviewKind; status: string }[],
+          };
+        try {
+          const applied = await preview.applyAndSettle(targetId);
+          // The form reloads with the adopted content; the stale-input
+          // comparison no longer applies to any remaining items.
+          preview.setSnapshot(null);
+          return (
+            applied ?? {
+              appliedKinds: [] as AutoGenPreviewKind[],
+              remaining: [],
+            }
+          );
+        } catch (e) {
+          throw new Error(
+            `保存はできましたが、自動生成プレビューの採用に失敗しました。もう一度保存してください。${e instanceof Error ? `（${e.message}）` : ""}`,
+          );
+        }
+      };
+      if (!form || !profile) throw new Error("編集画面の準備ができていません。");
+      await flushDraft();
       let f = form;
       if (memoryChoice === "duplicate") {
         // F-13: unify the duplicate routes — like the server-side
@@ -3943,7 +6855,15 @@ function DetailView({
           data,
           favorite: form.favorite,
           sync_to_chara_chat: syncChecked,
+          // The copy keeps the original's 未生成 state.
+          preserve_auto_generation_stale: true,
+          // The copy keeps the category assignments as edited in this
+          // form (saved together with the body).
+          category_ids: categoryIds,
         });
+        // 自動生成プレビュー方式: a preview made on this screen is
+        // adopted into the copy this save created.
+        const adoptedDup = await adoptPreview(created.id);
         // R-4: createProfile defers the chara_chat_sync queueing to
         // the caller (it returns null now) — queue it here so a
         // duplicate made with the sync checkbox on is still reflected,
@@ -3964,12 +6884,12 @@ function DetailView({
         }
         return {
           duplicatedTo: created.id,
-          linkRequeued: false,
-          flavorExamplesQueued: false,
-          videoQueued: false,
           charaSyncQueued,
           applyKind: null as "profile_apply" | "switch" | null,
           applyPhrase: null as string | null,
+          previewAppliedKinds: adoptedDup.appliedKinds,
+          previewRemaining: adoptedDup.remaining,
+          previewFailedKinds,
         };
       }
       if (memoryChoice === "reset") f = { ...form, avatarMemory: "" };
@@ -3990,7 +6910,7 @@ function DetailView({
       if (profile.summary && !f.summary.trim()) allowClear.push("summary");
       if (profile.greeting && !f.greeting) allowClear.push("greeting");
       if (profile.background.text && !f.bgText) allowClear.push("background_text");
-      // CR-07: 「私の扱い」 emptied on purpose must actually clear.
+      // CR-07: 「私との関係」 emptied on purpose must actually clear.
       if (profile.background.user_relationship && !f.userRelationship.trim())
         allowClear.push("user_relationship");
       // CR-19: 「演じる姿・状況」 emptied on purpose must actually clear.
@@ -4020,12 +6940,14 @@ function DetailView({
         f.themeColorSource !== profile.theme_color_source
       )
         allowClear.push("theme_color");
-      if (profile.voice.kind && !f.voiceKind.trim()) allowClear.push("voice_kind");
-      if (profile.voice.speed && !f.voiceSpeed.trim()) allowClear.push("voice_speed");
       for (const { key } of ELEMENT_DEFS) {
         if (profile.image_base.elements[key] && !f.elements[key])
           allowClear.push(`elements:${key}`);
       }
+      // With a completed preview to adopt, the immediate-apply
+      // request must be built from the adopted content, so apply_now
+      // is deferred to a second save of the fresh profile below.
+      const deferApplyNow = applyNow && previewHasCompleted;
       const updated = await api.updateProfile({
         id,
         name: form.name.trim(),
@@ -4033,29 +6955,94 @@ function DetailView({
         favorite: form.favorite,
         change_label: bigChange ? "名前・設定の変更" : "編集",
         allow_clear: allowClear,
-        apply_now: applyNow,
+        apply_now: deferApplyNow ? false : applyNow,
         sync_to_chara_chat: syncChecked,
         // F-3: the revision this form loaded — a stale form cannot
         // roll back a memory a generation write-back repaired since.
         avatar_memory_revision: form.avatarMemoryRevision,
       });
+      // Categories save together with the profile body (no separate
+      // category save button).
+      const categoriesDirty =
+        !sameIdSet(categoryIds, baselineCategoryIds);
+      if (categoriesDirty) {
+        try {
+          await api.setProfileCategories({
+            profile_id: id,
+            category_ids: categoryIds,
+          });
+        } catch (e) {
+          throw new Error(
+            `保存はできましたが、カテゴリの保存に失敗しました。もう一度保存してください。${e instanceof Error ? `（${e.message}）` : ""}`,
+          );
+        }
+      }
+      // 自動生成プレビュー方式: adopt the completed preview items
+      // into the just-saved profile.
+      const adopted = await adoptPreview(id);
+      let applyKind = updated.apply_kind;
+      let applyPhrase = updated.apply_phrase;
+      let charaSyncQueued = !!updated.chara_chat_sync_request_id;
+      if (deferApplyNow) {
+        // Re-save the fresh (adopted) profile with apply_now so the
+        // immediate-apply payload carries the adopted tone/flavor;
+        // the chara-chat sync rides along with that save too.
+        const fresh = (await api.getProfile({ id })).profile;
+        const reapplied = await api.updateProfile({
+          id,
+          name: fresh.name,
+          data: formToData(formFromProfile(fresh), fresh),
+          favorite: fresh.favorite,
+          change_label: "自動生成プレビューの採用",
+          allow_clear: [],
+          apply_now: true,
+          sync_to_chara_chat: syncChecked,
+          avatar_memory_revision: fresh.avatar_memory_revision,
+        });
+        applyKind = reapplied.apply_kind;
+        applyPhrase = reapplied.apply_phrase;
+        charaSyncQueued =
+          charaSyncQueued || !!reapplied.chara_chat_sync_request_id;
+      } else if (adopted.appliedKinds.length > 0 && syncChecked) {
+        // The sync queued by the save may carry pre-adoption content;
+        // queue it again so the reflection includes the adopted
+        // preview. A failure leaves the earlier queue standing.
+        try {
+          await api.createGenerationRequest({
+            profile_id: id,
+            kind: "chara_chat_sync",
+            payload: "{}",
+          });
+          charaSyncQueued = true;
+        } catch {
+          // Keep the save's own sync state.
+        }
+      }
       return {
         duplicatedTo: null as string | null,
-        linkRequeued: updated.link_summary_requeued,
-        // CR-12: a flavor_examples request was queued/refreshed by this save.
-        flavorExamplesQueued: !!updated.flavor_examples_request_id,
-        // CR-17: a video_transcript request was queued/refreshed by this save.
-        videoQueued: !!updated.video_transcript_request_id,
         // CR-24: a chara_chat_sync request was queued/refreshed by this save.
-        charaSyncQueued: !!updated.chara_chat_sync_request_id,
-        applyKind: updated.apply_kind,
-        applyPhrase: updated.apply_phrase,
+        charaSyncQueued,
+        applyKind,
+        applyPhrase,
+        previewAppliedKinds: adopted.appliedKinds,
+        previewRemaining: adopted.remaining,
+        previewFailedKinds,
       };
-    },
+  };
+
+  const saveMut = useMutation({
+    mutationFn: performSave,
     onSuccess: (r) => {
       setSaveError("");
+      setBaselineCategoryIds(categoryIds);
+      setConfirmBack(false);
       if (r.duplicatedTo) {
-        setSaveMsg("複製して新しいプロファイルとして保存しました。");
+        setSaveMsg(
+          "複製して新しいアバターとして保存しました。" +
+            (r.previewAppliedKinds.length > 0
+              ? `自動生成プレビューを採用しました（${r.previewAppliedKinds.map((k) => AUTO_GEN_KIND_LABELS[k]).join("・")}）。`
+              : ""),
+        );
         invalidateAll();
         navigate({ kind: "detail", id: r.duplicatedTo });
         return;
@@ -4071,26 +7058,35 @@ function DetailView({
       }
       const baseMsg =
         r.applyKind === "profile_apply"
-          ? "保存して、今すぐ反映リクエストを作成しました（反映待ち）。保存ボタンの直下に表示された定型文をチャットに貼って送信すると、口調・名前・呼び方が即時適用され、画像が変わっていれば候補生成→選択→セットまで進みます。"
+          ? "保存しました。下の文をチャットに貼ると、今のアバターに反映されます。"
           : r.applyKind === "switch"
-            ? "保存して、切替リクエストを作成しました（反映待ち）。保存ボタンの直下に表示された定型文をチャットに貼って送信すると、このアバターに切り替わります。"
+            ? "保存しました。下の文をチャットに貼ると切り替わります。"
             : profile?.is_active
-              ? "保存のみしました（次回切替時に反映）。今すぐ反映したい場合は「保存して今すぐ反映」を押してください。"
-              : "保存のみしました（次回切替時に反映）。";
+              ? "保存しました（次に切り替えたときに反映されます）。今すぐ反映したい場合は「保存して今すぐ反映」を押してください。"
+              : "保存しました（次に切り替えたときに反映されます）。";
+      const previewPending = r.previewRemaining.some(
+        (x) => x.status === "pending" || x.status === "processing",
+      );
       setSaveMsg(
-        (r.linkRequeued
-          ? `${baseMsg} 参考リンクが追加・変更されたため、要約の再生成を自動で依頼しました（準備中：参考リンク要約）。`
-          : baseMsg) +
-          (r.flavorExamplesQueued
-            ? " 「例文を自動作成」がオンで例文が未入力のフレーバー項目について、例文の自動作成を依頼しました（自動作成待ち）。"
+        baseMsg +
+          (r.previewAppliedKinds.length > 0
+            ? `自動生成プレビューを採用しました（${r.previewAppliedKinds.map((k) => AUTO_GEN_KIND_LABELS[k]).join("・")}）。`
             : "") +
-          (r.videoQueued
-            ? " 未処理の参考動画について、文字起こしの取得を依頼しました（準備中：参考動画）。"
+          (previewPending
+            ? "生成中の項目はまだ採用されていません。完了後にもう一度保存すると採用されます。"
+            : "") +
+          (r.previewFailedKinds.length > 0 &&
+          r.previewAppliedKinds.length === 0
+            ? "失敗した項目は採用されていません。"
             : "") +
           (r.charaSyncQueued
-            ? " キャラチャットへの反映リクエストを作成しました（連携先へ自動で取り込まれます）。"
+            ? " キャラチャットへ自動で反映しています。"
             : ""),
       );
+      // Saved: the unsaved-edit draft has served its purpose —
+      // unless preview items are still generating, whose group the
+      // draft carries so they can be adopted by a later save.
+      if (!previewPending) clearDraft();
       setForm(null);
       invalidateAll();
     },
@@ -4098,15 +7094,23 @@ function DetailView({
       setSaveError(e instanceof Error ? e.message : "保存に失敗しました。"),
   });
 
-  const switchMut = useMutation({
-    mutationFn: async () => await api.requestSwitch({ profile_id: id }),
-    onSuccess: (r) => {
-      setPhrase({ text: r.phrase, kind: "switch", origin: "switch" });
-      invalidateAll();
-    },
-    onError: (e) =>
-      setSaveError(e instanceof Error ? e.message : "切替リクエストに失敗しました。"),
-  });
+  // 自動生成プレビュー方式: the 「自動生成」 button under the
+  // キャラクター設定 section. It does NOT save: generation runs on
+  // the form input exactly as typed and the result shows as a
+  // preview in the panel; 保存 adopts it, 破棄 drops it. Unsaved
+  // edits are never lost (the draft persists them and the preview
+  // group). Switch issuance is NOT here — it lives on the list cards.
+  const startPreview = async () => {
+    if (!form || !profile) return;
+    await flushDraft();
+    setSaveMsg("");
+    await preview.start(
+      id,
+      form.name.trim(),
+      formToData(form, profile),
+      JSON.stringify(form),
+    );
+  };
 
   const dupMut = useMutation({
     mutationFn: async () => await api.duplicateProfile({ id }),
@@ -4129,11 +7133,97 @@ function DetailView({
   });
 
   const genMut = useMutation({
-    mutationFn: async (args: { kind: "image_generation" | "link_summary" | "trial_conversation" | "video_transcript" | "chara_chat_sync"; payload: string }) =>
+    mutationFn: async (args: { kind: "link_summary" | "trial_conversation" | "video_transcript" | "chara_chat_sync"; payload: string }) =>
       await api.createGenerationRequest({ profile_id: id, kind: args.kind, payload: args.payload }),
     onSuccess: () => invalidateAll(),
     onError: (e) =>
-      setSaveError(e instanceof Error ? e.message : "リクエストの作成に失敗しました。"),
+      setSaveError(e instanceof Error ? e.message : "生成の開始に失敗しました。"),
+  });
+
+  // 「画像を生成」: in-app generation. The edited elements travel
+  // with the start call and are saved server-side (elements only —
+  // other unsaved form edits stay unsaved). With no representative
+  // image the result auto-adopts as primary on completion; with one
+  // it comes back as a preview and the representative changes only
+  // when the user adopts it. No canned phrase: generation runs
+  // inside the app, and this button is its only trigger — saving or
+  // switching never generates an image.
+  const imageGenMut = useMutation({
+    mutationFn: async () => {
+      if (!profile) throw new Error("アバターの内容を読み込めていません。");
+      // Persist unsaved edits first: a reload while generation runs
+      // or completes must restore them (elements-only saving and
+      // the 未保存 state for other fields are unchanged).
+      await flushDraft();
+      const elements = form?.elements ?? profile.image_base.elements;
+      const r = await api.startImagePreviewGeneration({
+        profile_id: id,
+        elements,
+      });
+      return { elements, requestId: r.request_id };
+    },
+    onSuccess: (r) => {
+      setSaveError("");
+      // The elements are now saved; fold them into the baseline so
+      // only other unsaved edits (if any) keep the indicator on, and
+      // the elements-changed guidance hides. The form itself is left
+      // untouched, so those edits survive.
+      setBaselineFormJson((prev) => {
+        if (!prev) return prev;
+        try {
+          const baseline = JSON.parse(prev) as FormState;
+          return JSON.stringify({ ...baseline, elements: r.elements });
+        } catch {
+          return prev;
+        }
+      });
+      invalidateAll();
+    },
+    onError: (e) =>
+      setSaveError(
+        e instanceof Error ? e.message : "画像生成を開始できませんでした。",
+      ),
+  });
+
+  // Adopt the ready preview as the representative image (source
+  // 生成). The theme color re-acquires from the new image unless the
+  // user set it manually (server-side rule, same as uploads).
+  const adoptPreviewMut = useMutation({
+    mutationFn: async () => {
+      await flushDraft();
+      const url = profile?.image_preview?.url ?? null;
+      const candidate = url ? await extractDominantColor(url) : null;
+      return await api.adoptImagePreview({
+        profile_id: id,
+        theme_color_candidate: candidate,
+      });
+    },
+    onSuccess: () => {
+      setSaveError("");
+      setSaveMsg(
+        "代表画像にしました。反映するには、一覧のカードからの切り替えか「保存して今すぐ反映」を行ってください。",
+      );
+      invalidateAll();
+    },
+    onError: (e) =>
+      setSaveError(
+        e instanceof Error ? e.message : "プレビュー画像の採用に失敗しました。",
+      ),
+  });
+
+  const discardPreviewMut = useMutation({
+    mutationFn: async () => {
+      await flushDraft();
+      return await api.discardImagePreview({ profile_id: id });
+    },
+    onSuccess: () => {
+      setSaveError("");
+      invalidateAll();
+    },
+    onError: (e) =>
+      setSaveError(
+        e instanceof Error ? e.message : "プレビュー画像の破棄に失敗しました。",
+      ),
   });
 
   // Greeting re-creation: same trial_conversation flow as at creation
@@ -4150,20 +7240,21 @@ function DetailView({
       }),
     onSuccess: () => {
       setGreetingMsg(
-        "挨拶文の再作成リクエストを作成しました。チャット側で処理されると、挨拶文が新しいものに置き換わります。",
+        "挨拶文を作り直しています。完了すると置き換わります。",
       );
       invalidateAll();
     },
     onError: (e) =>
       setSaveError(
-        e instanceof Error ? e.message : "挨拶文の再作成リクエストの作成に失敗しました。",
+        e instanceof Error ? e.message : "挨拶文の再作成の開始に失敗しました。",
       ),
   });
 
   // A-09 alternative: give up on the image and use the profile without one.
   const imageNoneMut = useMutation({
     mutationFn: async () => {
-      if (!profile) throw new Error("プロファイルが読み込めていません。");
+      await flushDraft();
+      if (!profile) throw new Error("アバターの内容を読み込めていません。");
       for (const img of profile.images) {
         await api.removeImage({ profile_id: id, image_id: img.id });
       }
@@ -4181,8 +7272,7 @@ function DetailView({
       });
     },
     onSuccess: () => {
-      setForm(null);
-      setSaveMsg("画像なしで利用する設定にしました（画像は準備条件から外れます）。");
+      setSaveMsg("画像なしで利用する設定にしました。");
       invalidateAll();
     },
     onError: (e) =>
@@ -4191,6 +7281,7 @@ function DetailView({
 
   const uploadMut = useMutation({
     mutationFn: async (file: File) => {
+      await flushDraft();
       const { dataBase64, mimeType } = await fileToBase64(file);
       if (mimeType !== "image/png" && mimeType !== "image/jpeg" && mimeType !== "image/webp")
         throw new Error("対応形式は PNG / JPG / WebP です。");
@@ -4208,7 +7299,6 @@ function DetailView({
       });
     },
     onSuccess: () => {
-      setForm(null);
       invalidateAll();
     },
     onError: (e) =>
@@ -4217,6 +7307,7 @@ function DetailView({
 
   const addUrlMut = useMutation({
     mutationFn: async () => {
+      await flushDraft();
       // CR-10: best-effort dominant color for the URL image (null when
       // the image is not readable from here, e.g. CORS — the server then
       // keeps the current auto/default color).
@@ -4230,19 +7321,19 @@ function DetailView({
     },
     onSuccess: () => {
       setUrlInput("");
-      setForm(null);
       invalidateAll();
     },
     onError: (e) =>
-      setSaveError(e instanceof Error ? e.message : "URLの登録に失敗しました。"),
+      setSaveError(e instanceof Error ? e.message : "URLの画像の登録に失敗しました。"),
   });
 
   const primaryMut = useMutation({
     mutationFn: async (imageId: string) => {
+      await flushDraft();
       // CR-10: switching the representative image re-acquires the theme
       // color from the new primary (server skips this for manual colors).
       const img = profile?.images.find((i) => i.id === imageId);
-      const imgSrc = img ? (img.url ?? (img.source === "url" ? img.file : null)) : null;
+      const imgSrc = img ? (img.url ?? (/^https?:\/\//.test(img.file) ? img.file : null)) : null;
       const candidate = imgSrc ? await extractDominantColor(imgSrc) : null;
       return await api.setPrimaryImage({
         profile_id: id,
@@ -4251,19 +7342,20 @@ function DetailView({
       });
     },
     onSuccess: () => {
-      setForm(null);
       invalidateAll();
     },
   });
   const removeImgMut = useMutation({
-    mutationFn: async (imageId: string) =>
-      await api.removeImage({ profile_id: id, image_id: imageId }),
-    // CR-28: reset the edit form like the other image mutations do —
-    // the form carries image_base.image_ref as load-time state, so
-    // keeping the pre-deletion form would re-submit the deleted image's
-    // reference on the next save.
+    mutationFn: async (imageId: string) => {
+      await flushDraft();
+      return await api.removeImage({ profile_id: id, image_id: imageId });
+    },
+    // CR-28: the form carries image_base.image_ref as load-time
+    // state; the partial merge on profile refetch folds the fresh
+    // image_ref into form and baseline (the user never edits it),
+    // so keeping the form no longer re-submits a deleted image's
+    // reference — and unsaved edits survive image operations.
     onSuccess: () => {
-      setForm(null);
       invalidateAll();
     },
   });
@@ -4272,11 +7364,12 @@ function DetailView({
     mutationFn: async (historyId: number) =>
       await api.restoreHistory({ profile_id: id, history_id: historyId }),
     onSuccess: () => {
+      clearDraft();
       setForm(null);
       invalidateAll();
     },
     onError: (e) =>
-      setSaveError(e instanceof Error ? e.message : "復元に失敗しました。"),
+      setSaveError(e instanceof Error ? e.message : "元に戻すのに失敗しました。"),
   });
 
   async function exportJson(includePersonal: boolean) {
@@ -4298,23 +7391,152 @@ function DetailView({
   if (detail.error || !profile)
     return (
       <p className="mt-6 text-sm" style={{ color: "var(--accent)" }}>
-        プロファイルが見つかりませんでした。
+        アバターが見つかりませんでした。
       </p>
     );
 
   const trialResults = (genList.data?.requests ?? []).filter(
     (r) => r.kind === "trial_conversation",
   );
-  // An unfinished trial_conversation (or a greeting still marked
-  // pending) means a (re-)creation is already queued — block duplicates
-  // in the UI as well (the server upserts too).
-  const greetingRequestOpen =
-    profile.preparation.greeting === "pending" ||
-    trialResults.some(
-      (r) => r.status === "pending" || r.status === "processing",
-    );
+  // An unfinished trial_conversation means a (re-)creation is
+  // already queued — block duplicates in the UI as well (the server
+  // upserts too). A greeting merely deriving as pending with no open
+  // request is 未生成 and does not block re-creation.
+  const greetingRequestOpen = trialResults.some(
+    (r) => r.status === "pending" || r.status === "processing",
+  );
   const inputCls = "w-full rounded-lg px-3 py-2 text-sm";
   const inputStyle = { background: "var(--surface)", border: "1px solid var(--border)" };
+  // 編集画面の排他: アップロード追加は常に許可し、見た目の指定とURL追加だけを
+  // 競合させない。見た目の指定に値がある間（保存済みの値を含む）はURL追加を
+  // 非活性にする。既存画像の表示・代表切替・削除は排他の対象にしない。
+  // 両方に値がある状態では、URL欄だけは消せるよう活性に残し、追加ボタン
+  // は止めたままにする（見た目の指定側も同様に消せる状態を保つ）。
+  const currentElements = form?.elements ?? profile.image_base.elements;
+  const elementsFilled = elementsFilledOf(currentElements);
+  // Auto-adoption test, mirroring the server: no representative
+  // image means a generation completes straight into primary (and
+  // the thumbnail); with one, it lands as a preview to adopt.
+  const profileHasRepresentativeImage = hasRepresentativeImage(profile);
+  const urlAddInputDisabled = elementsFilled && !urlInput.trim();
+  const urlAddButtonDisabled =
+    elementsFilled || !urlInput.trim() || addUrlMut.isPending;
+  const categoryDirty =
+    !sameIdSet(categoryIds, baselineCategoryIds);
+  // Element-specification edits alone do not count as unsaved changes:
+  // they do not affect tone etc., so a switch request would change
+  // nothing — and pressing 「画像を生成」 saves the elements along
+  // with the generation start. The comparison therefore ignores `elements`;
+  // every other field keeps the usual unsaved tracking (indicator and
+  // back-confirmation alike, both driven by isDirty below).
+  const baselineForm = parseBaselineForm(baselineFormJson);
+  const formDirty =
+    form !== null && baselineFormJson !== null
+      ? formDirtyOf(form, baselineForm, baselineFormJson)
+      : false;
+  const syncDirty = syncDirtyOf(
+    syncOverride,
+    profile,
+    charaStatus.data?.available,
+  );
+  const isDirty =
+    formDirty || categoryDirty || syncDirty || memoryChoice !== "keep";
+  // Separate from isDirty: the element specification differing from
+  // the saved (baseline) one shows the "saving / switching does not
+  // change the image" warning instead of counting as an unsaved
+  // change. Reverting the elements to the saved values hides it, and
+  // 「画像を生成」 folds the saved elements into the baseline (see
+  // imageGenMut), hiding it too.
+  const elementsChanged =
+    form !== null ? elementsChangedOf(form, baselineForm) : false;
+  // The warning shown in the element editor and next to the save /
+  // switch buttons. Three states, all meaning "the image will not
+  // change unless 「画像を生成」 is pressed": elements edited but not
+  // yet saved; saved elements already differing from the elements
+  // the representative image was generated from (changed and saved
+  // without regenerating — this one persists after saving); and
+  // elements specified with no representative image at all.
+  const savedElementsMismatch =
+    profileHasRepresentativeImage &&
+    !!profile.representative_image_elements &&
+    !elementsEqual(
+      profile.image_base.elements,
+      profile.representative_image_elements,
+    );
+  const savedElementsNoImage =
+    !profileHasRepresentativeImage &&
+    elementsFilledOf(profile.image_base.elements) &&
+    profile.image_preview?.status !== "generating";
+  const elementsWarning = !elementsFilled
+    ? null
+    : elementsChanged
+      ? profileHasRepresentativeImage
+        ? ELEMENTS_CHANGED_NOTE
+        : ELEMENTS_CHANGED_NOTE_AUTO_ADOPT
+      : savedElementsMismatch
+        ? ELEMENTS_IMAGE_MISMATCH_NOTE
+        : savedElementsNoImage
+          ? ELEMENTS_NO_IMAGE_NOTE
+          : null;
+  const previewStale =
+    profile.image_preview?.status === "ready" &&
+    !!profile.image_preview.elements &&
+    !!form &&
+    !elementsEqual(form.elements, profile.image_preview.elements);
+  // 自動生成プレビュー方式: panel state. 未生成 labels combine the
+  // saved profile's stale/pending state with generation-input edits
+  // still unsaved in the form (the button previews from exactly that
+  // input, without saving); kinds already covered by the current
+  // preview drop out of the warning.
+  const autoGenRunning =
+    (profile.open_auto_generation_kinds ?? []).length > 0;
+  const autoGenNotGeneratedLabels = (() => {
+    const labels = new Set(autoGenerationNotGeneratedLabels(profile));
+    if (form && baselineFormJson) {
+      try {
+        const baseline = JSON.parse(baselineFormJson) as FormState;
+        const norm = (xs: string[]) =>
+          xs.map((x) => x.trim()).filter(Boolean).join("\n");
+        if (form.bgText !== baseline.bgText && form.bgText.trim())
+          labels.add("挨拶文・口調・フレーバー");
+        if (
+          norm(form.bgLinks) !== norm(baseline.bgLinks) &&
+          norm(form.bgLinks)
+        )
+          labels.add("参考資料の要約");
+        if (
+          norm(form.bgVideoUrls) !== norm(baseline.bgVideoUrls) &&
+          norm(form.bgVideoUrls)
+        )
+          labels.add("参考動画の取り込み");
+        if (form.portrayalFocus !== baseline.portrayalFocus) {
+          if (norm(form.bgLinks)) labels.add("参考資料の要約");
+          if (norm(form.bgVideoUrls)) labels.add("参考動画の取り込み");
+        }
+        if (form.flavorTraits.some((t) => traitNeedsAutoExamples(t)))
+          labels.add("フレーバー例文");
+      } catch {
+        // Baseline parse failure: saved-state labels still show.
+      }
+    }
+    for (const r of preview.active) {
+      if (r.status === "completed" || r.status === "pending" || r.status === "processing")
+        labels.delete(AUTO_GEN_KIND_LABELS[r.kind]);
+    }
+    return [...labels];
+  })();
+  const previewUnadopted = preview.active.length > 0;
+  const autoGenFailedItems = [
+    ...(profile.preparation.link_summary === "failed"
+      ? [{ label: "参考資料の要約", reason: profile.preparation_errors.link_summary }]
+      : []),
+    ...(profile.preparation.greeting === "failed"
+      ? [{ label: "挨拶文・口調・フレーバー", reason: profile.preparation_errors.greeting }]
+      : []),
+    ...(profile.preparation.video === "failed"
+      ? [{ label: "参考動画の取り込み", reason: profile.preparation_errors.video }]
+      : []),
+  ];
 
   return (
     <div>
@@ -4324,25 +7546,53 @@ function DetailView({
           aria-label="一覧に戻る"
           className="rounded-lg px-3 py-2 text-sm"
           style={{ border: "1px solid var(--border)" }}
-          onClick={() => navigate({ kind: "list" })}
+          onClick={() => {
+            if (isDirty || previewUnadopted) setConfirmBack(true);
+            else navigate({ kind: "list" });
+          }}
         >
           ← 一覧
         </button>
-        <h2 className="font-display min-w-0 flex-1 text-xl font-bold break-all">
+        <h2 className="font-display min-w-32 flex-1 text-xl font-bold break-all">
           {profile.name}
         </h2>
-        {profile.is_active && (
-          <span
-            className="rounded-full px-2 py-0.5 text-xs font-bold text-white"
-            style={{ background: "var(--teal)" }}
-          >
-            ● 使用中
-          </span>
-        )}
+        {profile.is_active && <ActiveBadge />}
         <PreparationBadge profile={profile} showDetail />
         <PendingApplyBadge profile={profile} />
         <PortrayalFailedBadge profile={profile} />
       </div>
+
+      {confirmBack && isDirty && (
+        <div
+          className="mt-3 rounded-lg p-3"
+          style={{ background: "var(--surface-alt)", border: "1.5px solid var(--gold)" }}
+          role="alert"
+        >
+          <p className="text-sm font-semibold">
+            未保存の変更{previewUnadopted ? "や、採用していない自動生成プレビュー" : ""}があります。保存せずに一覧へ戻りますか？入力とプレビューは下書きに残ります。
+          </p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button
+              type="button"
+              aria-label="保存せずに一覧へ戻る"
+              className="rounded-lg px-3 py-2 text-sm font-bold text-white"
+              style={{ background: "var(--accent)" }}
+              onClick={() => navigate({ kind: "list" })}
+            >
+              保存せずに戻る
+            </button>
+            <button
+              type="button"
+              aria-label="編集を続ける"
+              className="rounded-lg px-3 py-2 text-sm font-semibold"
+              style={{ border: "1px solid var(--border)", background: "var(--surface)" }}
+              onClick={() => setConfirmBack(false)}
+            >
+              編集を続ける
+            </button>
+          </div>
+        </div>
+      )}
 
       {(profile.pending_apply_count > 0 || profile.pending_switch_count > 0) && (
         <div
@@ -4351,12 +7601,12 @@ function DetailView({
           role="status"
         >
           <p className="text-sm font-semibold">
-            反映待ちのリクエストがあります
+            {profile.pending_switch_count > 0
+              ? `⏳ 切替待ちです（${profile.pending_switch_count}件）`
+              : "今のアバターへの反映待ちがあります"}
             {profile.pending_apply_count > 0 &&
-              `（プロファイル反映 ${profile.pending_apply_count}件）`}
-            {profile.pending_switch_count > 0 &&
-              `（切替 ${profile.pending_switch_count}件）`}
-            。下の定型文をチャットに貼って送信すると適用されます。完了・失敗で閉じられると、この表示は消えます。
+              `（反映待ち ${profile.pending_apply_count}件）`}
+            。下の文をチャットに貼ると実行されます。
           </p>
           {/* CR-04: open requests' phrases stay here for re-copying. */}
           {openSwitchesForProfile.map((r) => (
@@ -4364,7 +7614,7 @@ function DetailView({
               <PhraseBox phrase={r.phrase} kind="switch" />
               <div className="mt-1 flex justify-end">
                 <RequestDeleteButton
-                  ariaSubject={`「${r.profile_name}」への切替リクエスト`}
+                  ariaSubject={`「${r.profile_name}」への切り替え`}
                   deleteFn={async () =>
                     await api.deleteSwitchRequest({ request_id: r.id })
                   }
@@ -4387,7 +7637,7 @@ function DetailView({
                   <PhraseBox phrase={r.phrase} kind="apply" />
                   <div className="mt-1 flex justify-end">
                     <RequestDeleteButton
-                      ariaSubject={`「${r.profile_name ?? profile.name}」のプロファイル反映リクエスト`}
+                      ariaSubject={`「${r.profile_name ?? profile.name}」の今のアバターへの反映`}
                       deleteFn={async () =>
                         await api.deleteGenerationRequest({ request_id: r.id })
                       }
@@ -4408,24 +7658,38 @@ function DetailView({
       )}
 
       {/* Preview */}
-      <section aria-label="プレビュー" className="mt-4 rounded-2xl p-4" style={{ background: `color-mix(in srgb, ${profile.theme_color || DEFAULT_THEME_COLOR} 4%, var(--surface))`, border: `2px solid ${profile.theme_color || DEFAULT_THEME_COLOR}` }}>
-        <h3 className="font-display text-lg font-bold">プレビュー</h3>
+      <section aria-label="保存済みの設定" className="mt-4 rounded-2xl p-4" style={{ background: `color-mix(in srgb, ${profile.theme_color || DEFAULT_THEME_COLOR} 4%, var(--surface))`, border: `2px solid ${profile.theme_color || DEFAULT_THEME_COLOR}` }}>
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="font-display text-lg font-bold">保存済みの設定</h3>
+          <span
+            className="rounded-full px-2 py-0.5 text-xs font-bold"
+            style={{ border: "1.5px solid var(--teal)", color: "var(--teal)" }}
+          >
+            編集中の変更は未反映
+          </span>
+        </div>
+        <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
+          下のフォームで変えた内容は、保存するまでここには出ません。
+        </p>
         <div className="mt-3 flex flex-col gap-4 sm:flex-row">
           <div className="shrink-0">
             <AvatarTile profile={profile} size={128} />
-            <p className="mt-1 text-center text-xs" style={{ color: "var(--dim)" }}>{profile.images.length === 0 && !profile.image_base.image_ref ? "画像未設定" : profile.image_base.image_ref && profile.images.length === 0 ? `参照: ${profile.image_base.image_ref}` : "代表画像"}</p>
+            <p className="mt-1 text-center text-xs" style={{ color: "var(--dim)" }}>{profile.images.length === 0 && !profile.image_base.image_ref ? "画像未設定" : profile.image_base.image_ref && profile.images.length === 0 ? `画像の参照先: ${profile.image_base.image_ref}` : "代表画像"}</p>
           </div>
           <div className="min-w-0 flex-1">
             <p className="text-sm font-semibold">挨拶文</p>
             {profile.preparation.greeting === "failed" ? (
               <p className="mt-1 rounded-lg p-3 text-sm" style={{ background: "var(--surface-alt)", color: "var(--accent)" }}>
-                失敗（理由: {profile.preparation_errors.greeting ?? "理由不明"}）。下の「再試行」からもう一度依頼できます。
+                <FailureReason
+                  reason={profile.preparation_errors.greeting}
+                  message="挨拶文の作成に失敗しました。「挨拶文を再作成」から作り直せます。"
+                />
                 {profile.greeting && <span className="block mt-1" style={{ color: "var(--text)" }}>前回の挨拶文: 「{profile.greeting}」</span>}
               </p>
             ) : profile.greeting ? (
               <p className="mt-1 rounded-lg p-3 text-sm whitespace-pre-wrap" style={{ background: "var(--surface-alt)" }}>「{profile.greeting}」</p>
             ) : profile.preparation.greeting === "pending" ? (
-              <p className="mt-1 rounded-lg p-3 text-sm" style={{ background: "var(--surface-alt)", color: "var(--dim)" }}>準備中（挨拶文を生成しています。完了するとここに表示されます）</p>
+              <p className="mt-1 rounded-lg p-3 text-sm" style={{ background: "var(--surface-alt)", color: "var(--dim)" }}>{greetingRequestOpen ? "挨拶文を作成中です。完了するとここに表示されます。" : "挨拶文はまだ作られていません。「自動生成」でプレビューを作り、保存で採用できます。"}</p>
             ) : (
               <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>未設定</p>
             )}
@@ -4461,7 +7725,7 @@ function DetailView({
                         effective_frequency: effectiveFlavorFrequency(t, profile.flavor?.level ?? 3),
                       })),
                       links: profile.background.links,
-                      note: "挨拶文（greeting）を再作成してください。短い自己紹介・挨拶を生成し、結果は {greeting: string} で返してください。口調の構造化欄のうち手動指定（speech_sources が manual）の欄は変更せず、未設定・自動の欄は背景から推定して result の speech に含めて返してください。user_relationship（私の扱い）が指定されている場合は、その関係性に倣った接し方で挨拶文を作ってください。フレーバー項目を推定できる場合は result の flavor_traits に含めて返してください（手動指定の項目は変更しないでください）。各フレーバー項目は effective_frequency（実効頻度）に従ってください（0の項目は出さない）。",
+                      note: "挨拶文（greeting）を再作成してください。短い自己紹介・挨拶を生成し、結果は {greeting: string} で返してください。口調の構造化欄のうち手動指定（speech_sources が manual）の欄は変更せず、未設定・自動の欄は背景から推定して result の speech に含めて返してください。user_relationship（私との関係）が指定されている場合は、その関係性に倣った接し方で挨拶文を作ってください。speech.tuning.free_note はユーザーの追加の指示です。空でなければ、挨拶文・口調の生成ではこの指示に従ってください。フレーバー項目を推定できる場合は result の flavor_traits に含めて返してください（手動指定の項目は変更しないでください）。各フレーバー項目は effective_frequency（実効頻度）に従ってください（0の項目は出さない）。",
                     }),
                   );
                 }}
@@ -4469,7 +7733,7 @@ function DetailView({
                 {greetingRegenMut.isPending
                   ? "作成中…"
                   : greetingRequestOpen
-                    ? "再作成リクエスト済み（処理待ち）"
+                    ? "再作成中…"
                     : "挨拶文を再作成"}
               </button>
               {greetingMsg && (
@@ -4478,18 +7742,37 @@ function DetailView({
                 </p>
               )}
             </div>
-            <p className="mt-3 text-sm font-semibold">準備ステータス</p>
+            <p className="mt-3 text-sm font-semibold">口調</p>
+            <ul className="mt-1 space-y-1 text-sm">
+              {(
+                [
+                  { label: "一人称", value: profile.speech.structured.first_person, source: profile.speech.sources.first_person },
+                  { label: "二人称", value: profile.speech.structured.second_person, source: profile.speech.sources.second_person },
+                  { label: "私の呼び方", value: profile.call_user_as, source: profile.speech.sources.call_user_as },
+                  { label: "口癖", value: profile.speech.structured.catchphrase, source: profile.speech.sources.catchphrase },
+                  { label: "語尾・口調メモ", value: profile.speech.structured.memo, source: profile.speech.sources.memo },
+                  { label: "話し方の説明", value: profile.speech.style, source: profile.speech.sources.style },
+                ] as const
+              ).map((row) => (
+                <li key={row.label} className="flex flex-wrap items-center gap-2">
+                  <span style={{ color: "var(--dim)" }}>{row.label}:</span>
+                  <span className="break-words">{row.value ?? "未設定"}</span>
+                  <SpeechSourceBadge source={row.source} hasValue={!!row.value} />
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      {/* Preparation / portrayal / video status (kept out of the slim
+          preview above; the editable values live in the form below). */}
+      <section aria-label="自動生成の状況" className="mt-4 rounded-2xl p-4" style={{ background: "var(--surface)", border: "1px solid var(--border)" }}>
+        <h3 className="font-display text-lg font-bold">自動生成の状況</h3>
             <PreparationChecklist profile={profile} />
-            <p className="mt-3 text-sm font-semibold">私の扱い</p>
-            {profile.background.user_relationship ? (
-              <p className="mt-1 rounded-lg p-3 text-sm whitespace-pre-wrap" style={{ background: "var(--surface-alt)" }}>{profile.background.user_relationship}</p>
-            ) : (
-              <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>未指定（背景や呼び方から自然に推定されます）</p>
-            )}
-            <p className="mt-3 text-sm font-semibold">演じる姿・状況</p>
-            {profile.background.portrayal_focus ? (
-              <>
-                <p className="mt-1 rounded-lg p-3 text-sm whitespace-pre-wrap" style={{ background: "var(--surface-alt)", border: "1.5px solid var(--gold)" }}>{profile.background.portrayal_focus}</p>
+        {profile.background.portrayal_focus && (
+          <div className="mt-3">
+            <p className="text-sm font-semibold">演じる姿・状況が使えているか</p>
                 {profile.background.portrayal_focus_status === "failed" && (
                   <div className="mt-2 rounded-lg p-3 text-sm" style={{ background: "var(--surface-alt)", border: "1.5px solid var(--accent)" }} role="status">
                     <PortrayalFailedBadge profile={profile} />
@@ -4498,51 +7781,46 @@ function DetailView({
                     </p>
                     {portrayalCheckedLabels(profile).length > 0 && (
                       <p className="mt-1" style={{ color: "var(--dim)" }}>
-                        判定に使った資料: {portrayalCheckedLabels(profile).join("・")}
+                        確認した資料: {portrayalCheckedLabels(profile).join("・")}
                       </p>
                     )}
                     <p className="mt-1" style={{ color: "var(--dim)" }}>
-                      この指定は現在バイアスとして効いておらず、プロファイルは資料全体から通常どおり作られ、全体の姿で応答します（プロファイル自体は利用できます）。資料を追加・変更して再判定で当たる資料が見つかれば、指定は自動で再び有効になります。
+                      この指定は使われていないため、全体の姿で応答します。資料に合う部分が見つかれば、自動で有効に戻ります。
                     </p>
                   </div>
                 )}
                 {profile.background.portrayal_focus_status === "ok" && (
                   <p className="mt-1 text-sm" style={{ color: "var(--teal)" }}>
-                    ✓ 指定に当たる資料が見つかっています（バイアス有効
-                    {portrayalCheckedLabels(profile).length > 0 && `／判定に使った資料: ${portrayalCheckedLabels(profile).join("・")}`}
+                    ✓ 指定に合う資料が見つかりました（使えています
+                    {portrayalCheckedLabels(profile).length > 0 && `／確認した資料: ${portrayalCheckedLabels(profile).join("・")}`}
                     ）
                   </p>
                 )}
-              </>
-            ) : (
-              <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>未指定（バイアスなし。通常どおり全体から作られ、全体の姿で応答します）</p>
-            )}
-            <p className="mt-3 text-sm font-semibold">参考動画（文字起こし）</p>
-            {(profile.background.video_urls ?? []).length === 0 ? (
-              <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>未設定（参考動画URLは下の編集画面で、参考リンクとは別に追加できます）</p>
-            ) : (
-              <div className="mt-1">
-                <ul className="space-y-1 text-sm">
-                  {(profile.background.video_urls ?? []).map((u) => (
-                    <li key={u} className="break-all">
-                      <a href={u} target="_blank" rel="noreferrer" className="underline" style={{ color: "var(--teal)" }}>{u}</a>
-                      {isYouTubePlaylistUrl(u) && (
-                        <span className="ml-2 inline-block rounded-full px-2 py-0.5 align-middle text-xs font-bold" style={{ border: "1.5px solid var(--teal)", color: "var(--teal)" }}>再生リスト（各動画を文字起こし）</span>
-                      )}
-                    </li>
-                  ))}
-                </ul>
+          </div>
+        )}
+        {(profile.background.video_urls ?? []).length > 0 && (
+          <div className="mt-3">
+            <p className="text-sm font-semibold">参考動画の取り込み</p>
                 <p className="mt-1 text-sm">
-                  処理状態:{" "}
+                  状態:{" "}
                   {profile.preparation.video === "done"
-                    ? "完了（文字起こしを取得済み）"
+                    ? "完了"
                     : profile.preparation.video === "pending"
-                      ? "処理中（文字起こしを取得しています）"
+                      ? (profile.open_auto_generation_kinds ?? []).includes(
+                          "video_transcript",
+                        )
+                        ? "取り込み中"
+                        : "まだ取り込まれていません（「自動生成」でプレビューを作り、保存で採用できます）"
                       : profile.preparation.video === "failed"
                         ? "失敗"
                         : "対象外"}
                   {profile.preparation.video === "failed" && (
-                    <span style={{ color: "var(--accent)" }}>（理由: {profile.preparation_errors.video ?? "理由不明"}）</span>
+                    <span style={{ color: "var(--accent)" }}>
+                      <FailureReason
+                        reason={profile.preparation_errors.video}
+                        message="参考動画の取り込みに失敗しました。URLを確認して、「自動生成」で作り直してください。"
+                      />
+                    </span>
                   )}
                 </p>
                 {profile.background.video_notes && (
@@ -4553,7 +7831,7 @@ function DetailView({
                 )}
                 {(profile.background.unreadable_videos ?? []).length > 0 && (
                   <div className="mt-2">
-                    <p className="text-sm font-semibold" style={{ color: "var(--accent)" }}>文字起こしを取得できなかった動画</p>
+                    <p className="text-sm font-semibold" style={{ color: "var(--accent)" }}>取り込めなかった動画</p>
                     <ul className="mt-1 list-disc pl-5 text-sm space-y-1" style={{ color: "var(--accent)" }}>
                       {(profile.background.unreadable_videos ?? []).map((u) => (
                         <li key={u} className="break-all">{u}</li>
@@ -4561,132 +7839,40 @@ function DetailView({
                     </ul>
                   </div>
                 )}
-              </div>
-            )}
-            <p className="mt-3 text-sm font-semibold">口調の内訳（手動指定が自動生成より優先されます）</p>
-            <ul className="mt-1 space-y-1 text-sm">
-              {(
-                [
-                  { label: "一人称", value: profile.speech.structured.first_person, source: profile.speech.sources.first_person },
-                  { label: "二人称", value: profile.speech.structured.second_person, source: profile.speech.sources.second_person },
-                  { label: "私の呼び方", value: profile.call_user_as, source: profile.speech.sources.call_user_as },
-                  { label: "口癖", value: profile.speech.structured.catchphrase, source: profile.speech.sources.catchphrase },
-                  { label: "語尾・口調メモ", value: profile.speech.structured.memo, source: profile.speech.sources.memo },
-                  { label: "スタイル文", value: profile.speech.style, source: profile.speech.sources.style },
-                ] as const
-              ).map((row) => (
-                <li key={row.label} className="flex flex-wrap items-center gap-2">
-                  <span style={{ color: "var(--dim)" }}>{row.label}:</span>
-                  <span className="break-words">{row.value ?? "未設定"}</span>
-                  <SpeechSourceBadge source={row.source} hasValue={!!row.value} />
-                </li>
-              ))}
-            </ul>
-            <p className="mt-3 text-sm font-semibold">フレーバー（キャラクターらしさ）</p>
-            <p className="mt-1 text-sm">
-              量（一括・既定）: {profile.flavor?.level ?? 3}/5 — {FLAVOR_LEVEL_DESCRIPTIONS[profile.flavor?.level ?? 3] ?? ""}
-            </p>
-            {(() => {
-              const globalLv = profile.flavor?.level ?? 3;
-              const enabledTraits = (profile.flavor?.traits ?? []).filter((t) => t.enabled);
-              if (enabledTraits.length === 0) {
-                return (
-                  <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>
-                    有効なフレーバー項目は未設定です（背景リンクの要約や挨拶文の生成で自動で入ります）
-                  </p>
-                );
-              }
-              return (
-                <ul className="mt-1 space-y-2 text-sm">
-                  {enabledTraits.map((t) => {
-                    const eff = effectiveFlavorFrequency(t, globalLv);
-                    const differs = flavorFrequencyIsCustom(t, globalLv);
-                    return (
-                    <li key={t.id} className="rounded-lg p-2" style={{ background: differs ? "color-mix(in srgb, var(--gold) 8%, var(--surface-alt))" : "var(--surface-alt)", border: differs ? "1.5px solid var(--gold)" : "1px solid transparent" }}>
-                      <span className="flex flex-wrap items-center gap-2">
-                        <span className="font-semibold">{t.label}</span>
-                        <SpeechSourceBadge source={t.source} hasValue />
-                        <FlavorEffectiveBadge trait={t} globalLevel={globalLv} />
-                        {eff === 0 && <span className="text-xs font-bold" style={{ color: "var(--accent)" }}>この項目は出ません（実効0）</span>}
-                        {traitNeedsAutoExamples(t) && <AutoExamplesPendingBadge />}
-                        {t.scenes.length > 0 && (
-                          <span className="text-xs" style={{ color: "var(--dim)" }}>
-                            場面: {t.scenes.join("・")}
-                          </span>
-                        )}
-                      </span>
-                      {t.examples.length > 0 && (
-                        <span className="mt-0.5 block">
-                          フレーバーの例: 「{t.examples[0]}」
-                          {t.examples.length > 1 && (
-                            <span style={{ color: "var(--dim)" }}>（ほか{t.examples.length - 1}件）</span>
-                          )}
-                        </span>
-                      )}
-                      {traitNeedsAutoExamples(t) && (
-                        <span className="mt-0.5 block text-xs" style={{ color: "var(--dim)" }}>
-                          例文は自動作成待ちです（保存時にチャット側へ依頼済み、または次回保存で依頼されます）
-                        </span>
-                      )}
-                    </li>
-                    );
-                  })}
-                </ul>
-              );
-            })()}
-            {(profile.flavor?.traits ?? []).some((t) => !t.enabled) && (
-              <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
-                無効の項目が{(profile.flavor?.traits ?? []).filter((t) => !t.enabled).length}件あります（チャット側へは渡りません）。編集画面で有効に戻せます。
-              </p>
-            )}
-            <p className="mt-3 text-sm font-semibold">テーマカラー</p>
-            <p className="mt-1 flex flex-wrap items-center gap-2 text-sm">
-              <span
-                aria-hidden="true"
-                className="inline-block h-5 w-5 rounded"
-                style={{
-                  background: profile.theme_color || DEFAULT_THEME_COLOR,
-                  border: "1px solid var(--border)",
-                }}
-              />
-              {profile.theme_color || DEFAULT_THEME_COLOR}
-              <ThemeSourceBadge source={profile.theme_color_source ?? "default"} />
-              <span className="text-xs" style={{ color: "var(--dim)" }}>
-                一覧・フォーカスのカードはこの色で彩られます。下の編集画面で変更できます（手動指定は画像を差し替えても上書きされません）。
-              </span>
-            </p>
+          </div>
+        )}
             {profile.preparation.status === "needs_attention" && (
-              <div className="mt-3 rounded-lg p-3" style={{ border: "1.5px solid var(--accent)" }} aria-label="失敗した準備項目への対応">
-                <p className="text-sm font-bold" style={{ color: "var(--accent)" }}>失敗した項目への対応</p>
+              <div className="mt-3 rounded-lg p-3" style={{ border: "1.5px solid var(--accent)" }} aria-label="失敗した項目">
+                <p className="text-sm font-bold" style={{ color: "var(--accent)" }}>失敗した項目</p>
                 <div className="mt-2 flex flex-wrap gap-2">
                   {profile.preparation.image === "failed" && (
-                    <button type="button" aria-label="画像生成を再試行する" className="rounded-lg px-3 py-2 text-sm font-semibold text-white" style={{ background: "var(--accent)" }} disabled={genMut.isPending} onClick={() => genMut.mutate({ kind: "image_generation", payload: JSON.stringify({ name: profile.name, elements: profile.image_base.elements, note: "失敗した画像生成の再試行" }) })}>
-                      画像生成を再試行
+                    <button type="button" aria-label="画像をもう一度生成する" className="rounded-lg px-3 py-2 text-sm font-semibold text-white" style={{ background: "var(--accent)" }} disabled={imageGenMut.isPending || profile.image_preview?.status === "generating"} onClick={() => imageGenMut.mutate()}>
+                      画像を作り直す
                     </button>
                   )}
                   {profile.preparation.link_summary === "failed" && (
-                    <button type="button" aria-label="参考リンク要約を再試行する" className="rounded-lg px-3 py-2 text-sm font-semibold text-white" style={{ background: "var(--accent)" }} disabled={genMut.isPending} onClick={() => genMut.mutate({ kind: "link_summary", payload: JSON.stringify({ links: profile.background.links }) })}>
-                      参考リンク要約を再試行
+                    <button type="button" aria-label="参考資料の要約を作り直す" className="rounded-lg px-3 py-2 text-sm font-semibold text-white" style={{ background: "var(--accent)" }} disabled={genMut.isPending} onClick={() => genMut.mutate({ kind: "link_summary", payload: JSON.stringify({ links: profile.background.links }) })}>
+                      参考資料の要約を作り直す
                     </button>
                   )}
                   {profile.preparation.greeting === "failed" && (
-                    <button type="button" aria-label="挨拶文の生成を再試行する" className="rounded-lg px-3 py-2 text-sm font-semibold text-white" style={{ background: "var(--accent)" }} disabled={genMut.isPending} onClick={() => genMut.mutate({ kind: "trial_conversation", payload: JSON.stringify({ name: profile.name, speech_style: profile.speech.style, tuning: profile.speech.tuning, call_user_as: profile.call_user_as, background: profile.background.text, user_relationship: profile.background.user_relationship ?? null, video_notes: profile.background.video_notes ?? null, note: "失敗した挨拶文生成の再試行" }) })}>
-                      挨拶文の生成を再試行
+                    <button type="button" aria-label="挨拶文を作り直す" className="rounded-lg px-3 py-2 text-sm font-semibold text-white" style={{ background: "var(--accent)" }} disabled={genMut.isPending} onClick={() => genMut.mutate({ kind: "trial_conversation", payload: JSON.stringify({ name: profile.name, speech_style: profile.speech.style, tuning: profile.speech.tuning, call_user_as: profile.call_user_as, background: profile.background.text, user_relationship: profile.background.user_relationship ?? null, video_notes: profile.background.video_notes ?? null, note: "失敗した挨拶文生成の再試行" }) })}>
+                      挨拶文を作り直す
                     </button>
                   )}
                   {profile.preparation.video === "failed" && (
-                    <button type="button" aria-label="参考動画の文字起こしを再試行する" className="rounded-lg px-3 py-2 text-sm font-semibold text-white" style={{ background: "var(--accent)" }} disabled={genMut.isPending} onClick={() => genMut.mutate({ kind: "video_transcript", payload: JSON.stringify({ video_urls: profile.background.video_urls ?? [] }) })}>
-                      参考動画の文字起こしを再試行
+                    <button type="button" aria-label="参考動画を取り込み直す" className="rounded-lg px-3 py-2 text-sm font-semibold text-white" style={{ background: "var(--accent)" }} disabled={genMut.isPending} onClick={() => genMut.mutate({ kind: "video_transcript", payload: JSON.stringify({ video_urls: profile.background.video_urls ?? [] }) })}>
+                      参考動画を取り込み直す
                     </button>
                   )}
                 </div>
                 {profile.preparation.image === "failed" && (
                   <div className="mt-3">
-                    <p className="text-sm font-semibold">画像生成がうまくいかない場合の代替手段（A-09）</p>
+                    <p className="text-sm font-semibold">画像が作れない場合</p>
                     <ul className="mt-1 list-disc pl-5 text-sm space-y-1">
-                      <li>要素指定で作り直す: 下の「要素指定で再生成を依頼」から、要素を変えてもう一度生成を依頼できます（変えていない要素は保たれます）。</li>
-                      <li>別の画像を使う: 下の「アバター画像」から、手持ちの画像をアップロードするか、画像URLを登録できます。登録すると失敗状態は解除されます。</li>
-                      <li>画像なしにする: 画像なしでもプロファイルは利用できます。</li>
+                      <li>見た目の指定を直して、下の「見た目」にある「画像を生成」で作り直す</li>
+                      <li>下の「アバター画像」で別の画像をアップロードする</li>
+                      <li>画像なしで利用する</li>
                     </ul>
                     <button type="button" aria-label="画像なしで利用する" className="mt-2 rounded-lg px-3 py-2 text-sm font-semibold" style={{ border: "1px solid var(--border)" }} disabled={imageNoneMut.isPending} onClick={() => imageNoneMut.mutate()}>
                       {imageNoneMut.isPending ? "変更中…" : "画像なしで利用する"}
@@ -4695,20 +7881,18 @@ function DetailView({
                 )}
               </div>
             )}
-          </div>
-        </div>
       </section>
 
       <p className="mt-2 text-xs" style={{ color: "var(--dim)" }}>
         作成元:{" "}
         {profile.origin.type === "imported"
-          ? "既存から取り込み"
+          ? "取り込んだもの"
           : profile.origin.type === "auto_saved"
-            ? "別チャットから自動保存"
-            : "アプリで作成"}
+            ? "チャットから自動保存"
+            : "このアプリで作成"}
         {profile.origin.chat_link ? `（${profile.origin.chat_link}）` : ""} ／ 作成:{" "}
         {fmtDate(profile.created_at)} ／ 更新: {fmtDate(profile.updated_at)} ／ 最終使用:{" "}
-        {fmtDate(profile.last_used_at)} ／ 形式: avatar-profile v1.0
+        {fmtDate(profile.last_used_at)}
       </p>
 
       {/* CR-13: only a switch-button phrase stays here (near its button).
@@ -4730,21 +7914,9 @@ function DetailView({
       )}
 
       <div className="mt-3 flex flex-wrap gap-2">
-        {!profile.is_active && (
-          <button
-            type="button"
-            aria-label={`${profile.name}に切り替える`}
-            className="rounded-lg px-4 py-2 text-sm font-bold text-white"
-            style={{ background: "var(--accent)" }}
-            disabled={switchMut.isPending}
-            onClick={() => switchMut.mutate()}
-          >
-            切り替える
-          </button>
-        )}
         <button
           type="button"
-          aria-label="プロファイルを複製"
+          aria-label="アバターを複製"
           className="rounded-lg px-3 py-2 text-sm font-semibold"
           style={{ border: "1px solid var(--border)" }}
           disabled={dupMut.isPending}
@@ -4756,7 +7928,7 @@ function DetailView({
           (confirmDelete ? (
             <>
               <span className="flex items-center text-sm" style={{ color: "var(--accent)" }}>
-                本当に削除しますか？（30日間はゴミ箱から復元でき、その後は自動で完全削除されます。キャラチャットに反映済みのキャラクターは、そちらでは消えません）
+                削除しますか？30日間はゴミ箱から戻せます。その後は完全に削除されます。キャラチャット側は消えません。
               </span>
               <button
                 type="button"
@@ -4781,7 +7953,7 @@ function DetailView({
           ) : (
             <button
               type="button"
-              aria-label="プロファイルを削除"
+              aria-label="アバターを削除"
               className="rounded-lg px-3 py-2 text-sm font-semibold"
               style={{ border: "1px solid var(--accent)", color: "var(--accent)" }}
               onClick={() => setConfirmDelete(true)}
@@ -4790,25 +7962,53 @@ function DetailView({
             </button>
           ))}
       </div>
-      <p className="mt-2 text-xs" style={{ color: "var(--dim)" }}>保存すると、背景リンクの要約・参考動画の文字起こし・挨拶文の生成リクエストが自動で登録されます。実際の読み取りや生成はチャット側の処理です。リンクや文字起こしの読み取りは二段階が標準です：まず通常のテキスト取得で読み、読めなかったものは実ブラウザで開いて再取得します（全プロファイル共通）。リクエスト一覧に表示される案内文をチャットに貼ると処理が始まります（キャラチャットへの同期だけは自動で処理されます）。</p>
+      <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
+        複製・削除はすぐに実行されます。切り替えは、一覧のカードから行えます。
+      </p>
+      {elementsWarning && (
+        <div className="mt-2">
+          <ElementsChangedNote text={elementsWarning} />
+        </div>
+      )}
 
       {/* Images */}
       <section aria-label="アバター画像" className="mt-6">
         <h3 className="font-display text-lg font-bold">アバター画像</h3>
-        {profile.images.length === 0 ? (
+        <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
+          画像の追加・削除・代表画像の変更はすぐに保存されます。見た目の指定から画像を作る場合は、下の「見た目」にある「画像を生成」を使ってください（保存だけでは画像は変わりません）。
+        </p>
+        {profile.images.length === 0 && profile.is_default ? (
+          <div className="mt-2">
+            <img
+              src={jollyImage}
+              alt={`${profile.name}の画像（デフォルトの画像）`}
+              className="h-40 w-40 rounded-xl object-contain"
+              style={{ background: "var(--surface-alt)", border: "1.5px solid var(--border)" }}
+            />
+            <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>
+              画像が未設定のため、デフォルトの画像を表示しています。
+              {profile.image_base.image_ref && (
+                <>
+                  {" "}
+                  画像の参照先: {profile.image_base.image_ref}
+                </>
+              )}
+            </p>
+          </div>
+        ) : profile.images.length === 0 ? (
           <p className="mt-2 text-sm" style={{ color: "var(--dim)" }}>
             画像は未設定です。
             {profile.image_base.image_ref && (
               <>
                 {" "}
-                参照: {profile.image_base.image_ref}（実ファイルはチャット側で保持）
+                画像の参照先: {profile.image_base.image_ref}
               </>
             )}
           </p>
         ) : (
           <div className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-3">
             {profile.images.map((img) => {
-              const src = img.url ?? (img.source === "url" ? img.file : null);
+              const src = img.url ?? (/^https?:\/\//.test(img.file) ? img.file : null);
               return (
                 <figure
                   key={img.id}
@@ -4835,7 +8035,9 @@ function DetailView({
                     </div>
                   )}
                   <figcaption className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
-                    {img.is_primary ? "代表画像" : img.source}
+                    {img.is_primary
+                      ? `代表画像（${imageSourceLabel(img.source)}）`
+                      : imageSourceLabel(img.source)}
                   </figcaption>
                   <div className="mt-1 flex gap-1">
                     {!img.is_primary && (
@@ -4846,7 +8048,7 @@ function DetailView({
                         style={{ border: "1.5px solid var(--border)", background: "var(--surface-alt)" }}
                         onClick={() => primaryMut.mutate(img.id)}
                       >
-                        代表にする
+                        代表画像にする
                       </button>
                     )}
                     <button
@@ -4867,7 +8069,7 @@ function DetailView({
         <div className="mt-3 grid gap-3 sm:grid-cols-2">
           <div>
             <span className="text-sm font-semibold">
-              画像を追加（アップロード、PNG/JPG/WebP・10MBまで）
+              アップロードで追加（PNG/JPG/WebP・10MBまで）
             </span>
             <div className="mt-2 flex flex-wrap items-center gap-3">
               <label htmlFor="d-upload" className={uploadButtonClass} style={{ background: "var(--accent)", color: "var(--accent-ink)", border: "1.5px solid var(--accent)" }}>
@@ -4891,29 +8093,34 @@ function DetailView({
           </div>
           <div>
             <label htmlFor="d-imgurl" className="text-sm font-semibold">
-              画像を追加（URL）
+              URLで追加
             </label>
             <div className="mt-1 flex gap-2">
               <input
                 id="d-imgurl"
                 {...FIELDS.addImageByUrl.url}
-                className={inputCls}
+                aria-label="URLで画像を追加"
+                className={`${inputCls} ${urlAddInputDisabled ? "opacity-50" : ""}`}
                 style={inputStyle}
                 value={urlInput}
                 placeholder="https://…"
+                disabled={urlAddInputDisabled}
                 onChange={(e) => setUrlInput(e.target.value)}
               />
               <button
                 type="button"
                 aria-label="URLの画像を追加"
-                className="shrink-0 rounded-lg px-4 py-2 text-sm font-bold text-white shadow-sm transition hover:opacity-90 active:scale-[0.98] disabled:opacity-50"
+                className="shrink-0 rounded-lg px-4 py-2 text-sm font-bold text-white shadow-sm transition hover:opacity-90 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
                 style={{ background: "var(--accent)", border: "1.5px solid var(--accent)" }}
-                disabled={!urlInput.trim() || addUrlMut.isPending}
+                disabled={urlAddButtonDisabled}
                 onClick={() => addUrlMut.mutate()}
               >
                 ＋ URLで追加
               </button>
             </div>
+            <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
+              見た目の指定を入力している間は使えません。どちらか一方だけ使えます。
+            </p>
           </div>
         </div>
         <p className="mt-2 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
@@ -4923,94 +8130,107 @@ function DetailView({
 
       {/* Edit form */}
       {form && (
-        <section aria-label="プロファイル編集" className="mt-6">
-          <h3 className="font-display text-lg font-bold">設定の編集</h3>
+        <section aria-label="アバターの編集" className="mt-6">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="font-display text-lg font-bold">設定の編集</h3>
+            {isDirty && (
+              <span
+                className="rounded-full px-2 py-0.5 text-xs font-bold text-white"
+                style={{ background: "var(--gold)" }}
+                role="status"
+              >
+                未保存の変更があります
+              </span>
+            )}
+          </div>
           <div className="mt-3">
-            <ProfileFormFields form={form} setForm={setForm} showOptional={showOptionalDetail} onToggleOptional={() => setShowOptionalDetail(!showOptionalDetail)} elementsCollapsed={profile.image_base.type !== "elements"} hasImage={profile.image_base.type === "image" || profile.images.length > 0} />
-          </div>
-
-          <div className="mt-4 flex flex-wrap gap-2">
-            <button
-              type="button"
-              aria-label="参考リンクの要約を依頼"
-              className="rounded-lg px-3 py-2 text-sm font-semibold"
-              style={{ border: "1px solid var(--border)" }}
-              disabled={genMut.isPending || form.bgLinks.filter((l) => l.trim()).length === 0}
-              onClick={() =>
-                genMut.mutate({
-                  kind: "link_summary",
-                  payload: JSON.stringify({
-                    links: form.bgLinks.map((l) => l.trim()).filter(Boolean),
-                  }),
-                })
+            <ProfileFormFields
+              form={form}
+              setForm={setForm}
+              showOptional={showOptionalDetail}
+              onToggleOptional={() => setShowOptionalDetail(!showOptionalDetail)}
+              hasImage={profile.image_base.type === "image" || profile.images.length > 0}
+              editImageUrlInput={urlInput}
+              backgroundRegenNote
+              elementsNote={
+                profileHasRepresentativeImage
+                  ? "下の「画像を生成」で新しい画像を作れます。プレビューを採用するまで代表画像は変わりません。"
+                  : "下の「画像を生成」で新しい画像を作れます。代表画像がないため、完了すると自動で代表画像になります。"
               }
-            >
-              参考リンクの要約を依頼
-            </button>
-            <button
-              type="button"
-              aria-label="要素指定で画像の再生成を依頼"
-              className="rounded-lg px-3 py-2 text-sm font-semibold"
-              style={{ border: "1px solid var(--border)" }}
-              disabled={genMut.isPending}
-              onClick={() =>
-                genMut.mutate({
-                  kind: "image_generation",
-                  payload: JSON.stringify({
-                    name: form.name,
-                    elements: form.elements,
-                    note: "要素指定の一部変更を含む再生成。変えていない要素は保つこと",
-                  }),
-                })
+              elementsChanged={!!elementsWarning}
+              elementsChangedNote={elementsWarning ?? undefined}
+              elementsSlot={
+                <ImageGenerationPanel
+                  status={profile.image_preview?.status ?? null}
+                  previewUrl={profile.image_preview?.url ?? null}
+                  error={profile.image_preview?.error ?? null}
+                  elementsFilled={elementsFilled}
+                  description={
+                    profileHasRepresentativeImage
+                      ? "この指定で画像を作ります（編集中の指定は一緒に保存され、他の変更は未保存のままです）。プレビューを採用するまで代表画像は変わりません。"
+                      : "この指定で画像を作ります（編集中の指定は一緒に保存され、他の変更は未保存のままです）。代表画像がないため、完了すると自動で代表画像になります。"
+                  }
+                  readyNote={
+                    profileHasRepresentativeImage
+                      ? "生成プレビュー（まだ代表画像ではありません）"
+                      : "生成プレビュー（「この画像を代表画像にする」で代表画像になります）"
+                  }
+                  staleWarning={
+                    previewStale
+                      ? "⚠ 見た目の指定が変わっています。プレビューは変更前の指定で作られた画像で、採用すると代表画像になります。作り直す場合は「画像を生成」を押してください。"
+                      : null
+                  }
+                  generatingNote={
+                    profileHasRepresentativeImage
+                      ? "生成中です（数十秒かかる場合があります）。完了するとプレビューが表示されます。"
+                      : "生成中です（数十秒かかる場合があります）。完了すると自動で代表画像になります。"
+                  }
+                  generatePending={imageGenMut.isPending}
+                  onGenerate={() => imageGenMut.mutate()}
+                  onAdopt={() => adoptPreviewMut.mutate()}
+                  adoptPending={adoptPreviewMut.isPending}
+                  onDiscard={() => discardPreviewMut.mutate()}
+                  discardPending={discardPreviewMut.isPending}
+                  previewAlt={`${profile.name}の生成した画像のプレビュー`}
+                />
               }
-            >
-              要素指定で再生成を依頼
-            </button>
-            <button
-              type="button"
-              aria-label="参考動画の文字起こしを依頼"
-              className="rounded-lg px-3 py-2 text-sm font-semibold"
-              style={{ border: "1px solid var(--border)" }}
-              disabled={genMut.isPending || form.bgVideoUrls.filter((l) => l.trim()).length === 0}
-              onClick={() =>
-                genMut.mutate({
-                  kind: "video_transcript",
-                  payload: JSON.stringify({
-                    video_urls: form.bgVideoUrls.map((l) => l.trim()).filter(Boolean),
-                  }),
-                })
+              afterCharacterSlot={
+                <AutoGenerationPanel
+                  onRun={() => void startPreview()}
+                  running={autoGenRunning}
+                  starting={preview.starting}
+                  disabled={!form || saveMut.isPending || !form.name.trim()}
+                  notGeneratedLabels={autoGenNotGeneratedLabels}
+                  failedItems={autoGenFailedItems}
+                  note="押しても保存されず、今のアバターは変わりません。未保存の入力は消えません。手で直した項目は上書きされません。"
+                  preview={preview}
+                  previewStaleInput={
+                    !!preview.snapshot &&
+                    preview.snapshot !== JSON.stringify(form)
+                  }
+                  manualSpeechKeys={manualSpeechKeysOf(form)}
+                  manualFlavorLabels={manualFlavorLabelsOf(form)}
+                />
               }
-            >
-              参考動画の文字起こしを依頼
-            </button>
-            <button
-              type="button"
-              aria-label="キャラチャットへ反映を依頼"
-              className="rounded-lg px-3 py-2 text-sm font-semibold"
-              style={{ border: "1px solid var(--border)" }}
-              disabled={genMut.isPending || !charaStatus.data?.available}
-              title={charaStatus.data?.available ? undefined : "連携先アプリが見つからないため利用できません"}
-              onClick={() =>
-                genMut.mutate({
-                  kind: "chara_chat_sync",
-                  payload: JSON.stringify({}),
-                })
+              categorySlot={
+                <ProfileCategoryEditor
+                  profile={profile}
+                  selected={categoryIds}
+                  onChange={setCategoryIds}
+                />
               }
-            >
-              キャラチャットへ反映を依頼
-            </button>
-          </div>
-
+              optionsSlot={
+                <>
           <fieldset className="mt-4">
             <legend className="text-sm font-semibold">
-              名前・バックグラウンドを大きく変える場合の固有の記憶の扱い
+              名前・人物設定を大きく変える場合、このアバターだけの記憶をどうしますか
             </legend>
             <div className="mt-1 flex flex-wrap gap-3 text-sm">
               {(
                 [
                   ["keep", "引き継ぐ"],
-                  ["reset", "リセットする"],
-                  ["duplicate", "複製して新しいプロファイルにする"],
+                  ["reset", "記憶を消す"],
+                  ["duplicate", "複製して新しいアバターにする"],
                 ] as const
               ).map(([v, label]) => (
                 <label key={v} className="flex min-h-9 items-center gap-1.5">
@@ -5037,30 +8257,89 @@ function DetailView({
             />
           </div>
 
-          <div className="mt-4 flex flex-wrap gap-2">
+                </>
+              }
+            />
+          </div>
+
+          <div className="mt-4 space-y-3">
+            <div>
+              <h4 className="text-sm font-bold">保存済みの内容を反映</h4>
+              <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>
+                編集中の変更は含まれません。
+              </p>
+              <div className="mt-2 flex flex-wrap gap-2">
             <button
               type="button"
-              aria-label="保存のみ（次回切替時に反映）"
+              aria-label="キャラチャットへ反映する"
+              className="rounded-lg px-3 py-2 text-sm font-semibold"
+              style={{ border: "1px solid var(--border)" }}
+              disabled={genMut.isPending || !charaStatus.data?.available}
+              title={charaStatus.data?.available ? undefined : "キャラチャットが見つからないため使えません"}
+              onClick={() =>
+                genMut.mutate({
+                  kind: "chara_chat_sync",
+                  payload: JSON.stringify({}),
+                })
+              }
+            >
+              キャラチャットへ反映する
+            </button>
+              </div>
+            </div>
+          </div>
+
+          {isDirty && (
+            <p className="mt-4 text-sm font-bold" style={{ color: "var(--gold)" }} role="status">
+              未保存の変更があります（カテゴリも一緒に保存されます）
+            </p>
+          )}
+          {elementsWarning && (
+            <div className="mt-4">
+              <ElementsChangedNote text={elementsWarning} />
+            </div>
+          )}
+          <div className="mt-4 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              aria-label="保存する（次に切り替えたときに反映）"
               className="rounded-lg px-5 py-2.5 text-sm font-bold"
               style={{ border: "2px solid var(--accent)", color: "var(--accent)" }}
-              disabled={saveMut.isPending || !form.name.trim()}
+              disabled={saveMut.isPending || preview.starting || !form.name.trim()}
               onClick={() => saveMut.mutate(false)}
             >
-              {saveMut.isPending ? "保存中…" : "保存のみ（次回切替時に反映）"}
+              {saveMut.isPending ? "保存中…" : "保存する（次に切り替えたときに反映）"}
             </button>
+            {profile.is_active && (
+              <button
+                type="button"
+                aria-label="保存して今すぐ反映"
+                className="rounded-lg px-5 py-2.5 text-sm font-bold text-white"
+                style={{ background: "var(--accent)" }}
+                disabled={saveMut.isPending || preview.starting || !form.name.trim()}
+                onClick={() => saveMut.mutate(true)}
+              >
+                {saveMut.isPending ? "保存中…" : "保存して今すぐ反映"}
+              </button>
+            )}
             <button
               type="button"
-              aria-label="保存して今すぐ反映"
-              className="rounded-lg px-5 py-2.5 text-sm font-bold text-white"
-              style={{ background: "var(--accent)" }}
-              disabled={saveMut.isPending || !form.name.trim()}
-              onClick={() => saveMut.mutate(true)}
+              aria-label="一覧へ戻る"
+              className="rounded-lg px-4 py-2 text-sm font-bold"
+              style={{ border: "1.5px solid var(--border)", background: "var(--surface-alt)" }}
+              onClick={() => {
+                if (isDirty || previewUnadopted) setConfirmBack(true);
+                else navigate({ kind: "list" });
+              }}
             >
-              {saveMut.isPending ? "保存中…" : "保存して今すぐ反映"}
+              一覧へ戻る
             </button>
           </div>
           <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
-            「保存して今すぐ反映」: 使用中のプロファイルなら反映リクエスト（口調・名前・呼び方は即時適用、画像が変われば候補生成→選択→セット）を作成し、使用中でなければ切替リクエストを作成します。どちらも作成直後にこのボタンの直下に定型文が表示されるので、それをコピーしてチャットに貼って送信すると適用されます（定型文コピペ方式）。適用されるまでは「反映待ち」と表示されます。
+            保存だけでは自動生成も画像生成も行われません。自動生成はキャラクター設定欄の下の「自動生成」、画像生成は「見た目」の「画像を生成」から行います。
+            {profile.is_active
+              ? "「保存して今すぐ反映」では、表示される文をチャットに貼ってください。"
+              : "切り替えは、一覧のカードから行えます。"}
           </p>
           {!form.name.trim() && (
             <p className="mt-1 text-xs" style={{ color: "var(--accent)" }}>
@@ -5096,14 +8375,14 @@ function DetailView({
       )}
 
       {/* Trial conversation */}
-      <section aria-label="試し会話プレビュー" className="mt-8">
-        <h3 className="font-display text-lg font-bold">試し会話プレビュー</h3>
+      <section aria-label="挨拶文の試し作成" className="mt-8">
+        <h3 className="font-display text-lg font-bold">挨拶文の試し作成</h3>
         <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>
-          現在の設定で短い挨拶文の生成をチャット側に依頼します。試し会話はアバター固有の記憶には残りません。
+          保存済みの設定で短い挨拶文を作ります。完了すると挨拶文・口調・フレーバーに反映される場合があります。このアバターだけの記憶には残りません。
         </p>
         <button
           type="button"
-          aria-label="試し会話を依頼"
+          aria-label="試しに挨拶文を作る"
           className="mt-2 rounded-lg px-4 py-2 text-sm font-semibold text-white"
           style={{ background: "var(--accent)" }}
           disabled={genMut.isPending}
@@ -5136,7 +8415,7 @@ function DetailView({
             })
           }
         >
-          試し会話を依頼
+          試しに挨拶文を作る
         </button>
         <ul className="mt-3 space-y-2">
           {trialResults.map((r) => (
@@ -5156,7 +8435,10 @@ function DetailView({
               )}
               {r.status === "failed" && (
                 <p className="mt-2" style={{ color: "var(--accent)" }}>
-                  失敗: {r.reason ?? "理由不明"}
+                  <FailureReason
+                    reason={r.reason}
+                    message="試しの挨拶文の作成に失敗しました。もう一度お試しください。"
+                  />
                 </p>
               )}
             </li>
@@ -5165,11 +8447,11 @@ function DetailView({
       </section>
 
       {/* Generation requests for this profile */}
-      <section aria-label="生成リクエストの状態" className="mt-8">
-        <h3 className="font-display text-lg font-bold">生成リクエスト</h3>
+      <section aria-label="生成・反映の記録" className="mt-8">
+        <h3 className="font-display text-lg font-bold">生成・反映の記録</h3>
         {(genList.data?.requests ?? []).length === 0 ? (
           <p className="mt-2 text-sm" style={{ color: "var(--dim)" }}>
-            リクエストはありません。
+            生成・反映の記録はありません。
           </p>
         ) : (
           <ul className="mt-2 space-y-2">
@@ -5185,12 +8467,17 @@ function DetailView({
                   {fmtDate(r.created_at)}
                 </span>
                 {r.status === "failed" && (
-                  <span style={{ color: "var(--accent)" }}>{r.reason ?? "理由不明"}</span>
+                  <span style={{ color: "var(--accent)" }}>
+                    <FailureReason
+                      reason={r.reason}
+                      message={`${genKindLabel(r.kind)}に失敗しました。作り直すか、この記録を削除してください。`}
+                    />
+                  </span>
                 )}
                 {canDeleteRequest(r.status) && (
                   <span className="ml-auto">
                     <RequestDeleteButton
-                      ariaSubject={`${genKindLabel(r.kind)}リクエスト`}
+                      ariaSubject={`${genKindLabel(r.kind)}の記録`}
                       deleteFn={async () =>
                         await api.deleteGenerationRequest({ request_id: r.id })
                       }
@@ -5215,35 +8502,35 @@ function DetailView({
 
       {/* Export */}
       <section aria-label="書き出し" className="mt-8">
-        <h3 className="font-display text-lg font-bold">書き出し（JSON）</h3>
+        <h3 className="font-display text-lg font-bold">ファイルに書き出す</h3>
         <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>
-          avatar-profile v1.0 形式で書き出します。画像はファイル参照として含まれます。私の情報（固有の記憶・呼び方）を含めるかどうか選べます。
+          JSONファイルとして書き出します。あなたに関する情報（このアバターだけの記憶・私の呼び方）を含めるか選べます。
         </p>
         <div className="mt-2 flex flex-wrap gap-2">
           <button
             type="button"
-            aria-label="私の情報を含めて書き出す"
+            aria-label="あなたに関する情報を含めて書き出す"
             className="rounded-lg px-3 py-2 text-sm font-semibold"
             style={{ border: "1px solid var(--border)" }}
             onClick={() => void exportJson(true)}
           >
-            私の情報を含めて書き出す
+            あなたに関する情報を含めて書き出す
           </button>
           <button
             type="button"
-            aria-label="私の情報を除いて書き出す"
+            aria-label="あなたに関する情報を除いて書き出す"
             className="rounded-lg px-3 py-2 text-sm font-semibold"
             style={{ border: "1px solid var(--border)" }}
             onClick={() => void exportJson(false)}
           >
-            私の情報を除いて書き出す
+            あなたに関する情報を除いて書き出す
           </button>
         </div>
       </section>
 
       {/* History */}
       <section aria-label="変更履歴" className="mt-8">
-        <h3 className="font-display text-lg font-bold">変更履歴（最新20版）</h3>
+        <h3 className="font-display text-lg font-bold">変更履歴（最新20件）</h3>
         {(history.data?.versions ?? []).length === 0 ? (
           <p className="mt-2 text-sm" style={{ color: "var(--dim)" }}>
             履歴はまだありません。編集を保存すると、変更前の状態がここに残ります。
@@ -5262,13 +8549,13 @@ function DetailView({
                 </span>
                 <button
                   type="button"
-                  aria-label={`${fmtDate(v.created_at)}の版に戻す`}
+                  aria-label={`${fmtDate(v.created_at)}の状態に戻す`}
                   className="ml-auto rounded-lg px-3 py-1.5 text-sm font-semibold"
                   style={{ border: "1px solid var(--border)" }}
                   disabled={restoreMut.isPending}
                   onClick={() => restoreMut.mutate(v.id)}
                 >
-                  この版に戻す
+                  この状態に戻す
                 </button>
               </li>
             ))}
@@ -5292,6 +8579,13 @@ function parseTrialText(result: string): string {
 // Trash view
 // ---------------------------------------------------------------------------
 
+// Days until a trashed profile is purged for good (30 days after
+// deletion, floored at 0).
+function trashDaysLeft(p: Profile): number {
+  const deletedAt = p.deleted_at ? new Date(p.deleted_at).getTime() : Date.now();
+  return Math.max(0, 30 - Math.floor((Date.now() - deletedAt) / 86_400_000));
+}
+
 function TrashView({ navigate }: { navigate: (v: View) => void }) {
   const queryClient = useQueryClient();
   const trash = useQuery({
@@ -5299,20 +8593,32 @@ function TrashView({ navigate }: { navigate: (v: View) => void }) {
     queryFn: () => api.listTrash({}),
   });
   const [confirmPurge, setConfirmPurge] = useState<string | null>(null);
+  const [trashError, setTrashError] = useState("");
   const restoreMut = useMutation({
     mutationFn: async (pid: string) => await api.restoreProfile({ id: pid }),
     onSuccess: () => {
+      setTrashError("");
       void queryClient.invalidateQueries({ queryKey: ["trash"] });
       void queryClient.invalidateQueries({ queryKey: ["profiles"] });
     },
+    onError: (e) =>
+      setTrashError(e instanceof Error ? e.message : "元に戻すのに失敗しました。"),
   });
   const purgeMut = useMutation({
     mutationFn: async (pid: string) => await api.purgeProfile({ id: pid }),
     onSuccess: () => {
       setConfirmPurge(null);
+      setTrashError("");
       void queryClient.invalidateQueries({ queryKey: ["trash"] });
     },
+    onError: (e) =>
+      setTrashError(e instanceof Error ? e.message : "完全削除に失敗しました。"),
   });
+  const trashProfiles = trash.data?.profiles ?? [];
+  const nearestDaysLeft =
+    trashProfiles.length > 0
+      ? Math.min(...trashProfiles.map((p) => trashDaysLeft(p)))
+      : null;
 
   return (
     <div>
@@ -5326,11 +8632,18 @@ function TrashView({ navigate }: { navigate: (v: View) => void }) {
         >
           ← 一覧
         </button>
-        <h2 className="font-display text-xl font-bold">ゴミ箱（30日間復元可）</h2>
+        <h2 className="font-display text-xl font-bold">ゴミ箱</h2>
       </div>
       <p className="mt-2 text-sm" style={{ color: "var(--dim)" }}>
-        削除から30日を過ぎたプロファイルは、自動で完全削除されます。
+        {trash.data && trashProfiles.length > 0
+          ? `${trashProfiles.length}件あります。削除から30日で完全に削除されます（最も近い期限まで約${nearestDaysLeft}日）。`
+          : "削除から30日を過ぎると、自動で完全に削除されます。"}
       </p>
+      {(trashError || trash.error) && (
+        <p className="mt-2 text-sm" style={{ color: "var(--accent)" }} role="alert">
+          {trashError || "ゴミ箱の読み込みに失敗しました。再度お試しください。"}
+        </p>
+      )}
       {trash.isPending && <p className="mt-4 text-sm">読み込み中…</p>}
       {trash.data && trash.data.profiles.length === 0 && (
         <p className="mt-4 text-sm" style={{ color: "var(--dim)" }}>
@@ -5339,11 +8652,7 @@ function TrashView({ navigate }: { navigate: (v: View) => void }) {
       )}
       <div className="mt-4 space-y-3">
         {(trash.data?.profiles ?? []).map((p) => {
-          const deletedAt = p.deleted_at ? new Date(p.deleted_at).getTime() : Date.now();
-          const daysLeft = Math.max(
-            0,
-            30 - Math.floor((Date.now() - deletedAt) / 86_400_000),
-          );
+          const daysLeft = trashDaysLeft(p);
           return (
             <article
               key={p.id}
@@ -5354,18 +8663,18 @@ function TrashView({ navigate }: { navigate: (v: View) => void }) {
               <div className="min-w-0 flex-1">
                 <h3 className="font-display font-bold break-all">{p.name}</h3>
                 <p className="text-xs" style={{ color: "var(--dim)" }}>
-                  削除: {fmtDate(p.deleted_at)} ／ 復元期限まで約{daysLeft}日
+                  削除した日: {fmtDate(p.deleted_at)} ／ 戻せる期限まで約{daysLeft}日
                 </p>
               </div>
               <button
                 type="button"
-                aria-label={`${p.name}を復元する`}
+                aria-label={`${p.name}を戻す`}
                 className="rounded-lg px-3 py-2 text-sm font-semibold text-white"
                 style={{ background: "var(--teal)" }}
                 disabled={restoreMut.isPending}
                 onClick={() => restoreMut.mutate(p.id)}
               >
-                復元
+                戻す
               </button>
               {confirmPurge === p.id ? (
                 <>
@@ -5417,17 +8726,51 @@ function TrashView({ navigate }: { navigate: (v: View) => void }) {
 
 export function App() {
   const [view, setView] = useState<View>({ kind: "list" });
+  // The current screen persists server-side (ui_settings current_view)
+  // and is restored on load: if the iframe reloads while an in-app
+  // generation is running/completing, the user stays on the edit
+  // screen they were on instead of being dropped back to the list.
+  const [viewRestored, setViewRestored] = useState(false);
+  const uiSettings = useQuery({
+    queryKey: ["ui-settings"],
+    queryFn: () => api.getUiSettings({}),
+    staleTime: Infinity,
+  });
+  useEffect(() => {
+    if (viewRestored) return;
+    if (uiSettings.isPending) return;
+    const raw = uiSettings.data?.current_view ?? null;
+    if (raw === "create") setView({ kind: "create" });
+    else if (raw === "trash") setView({ kind: "trash" });
+    else if (raw?.startsWith("detail:"))
+      setView({ kind: "detail", id: raw.slice("detail:".length) });
+    setViewRestored(true);
+  }, [uiSettings.isPending, uiSettings.data, viewRestored]);
+  const navigate = (v: View) => {
+    setView(v);
+    const value =
+      v.kind === "detail" ? `detail:${v.id}` : v.kind;
+    void api
+      .setUiSetting({ key: "current_view", value })
+      .catch(() => undefined);
+  };
 
   return (
     <div className="min-h-screen" style={{ background: "var(--bg)", color: "var(--text)" }}>
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
       <main className="mx-auto w-full max-w-3xl px-4 pt-4 pb-10">
-        {view.kind === "list" && <ListView navigate={setView} />}
-        {view.kind === "create" && <CreateView navigate={setView} />}
-        {view.kind === "detail" && (
-          <DetailView key={view.id} id={view.id} navigate={setView} />
+        {!viewRestored ? (
+          <p className="mt-6 text-sm">読み込み中…</p>
+        ) : (
+          <>
+            {view.kind === "list" && <ListView navigate={navigate} />}
+            {view.kind === "create" && <CreateView navigate={navigate} />}
+            {view.kind === "detail" && (
+              <DetailView key={view.id} id={view.id} navigate={navigate} />
+            )}
+            {view.kind === "trash" && <TrashView navigate={navigate} />}
+          </>
         )}
-        {view.kind === "trash" && <TrashView navigate={setView} />}
       </main>
     </div>
   );

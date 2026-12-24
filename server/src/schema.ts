@@ -2,7 +2,7 @@ import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 // One row per avatar profile. Queryable fields are columns; the full
 // avatar-profile v1.0 payload (background, images, image_base, speech,
-// voice, switch_settings, origin) lives in `data` as JSON.
+// switch_settings, origin) lives in `data` as JSON.
 export const profiles = sqliteTable("profiles", {
   id: text("id").primaryKey(),
   name: text("name").notNull(),
@@ -41,6 +41,26 @@ export const switchRequests = sqliteTable("switch_requests", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 });
 
+// Categories for organizing profiles (same mechanism as the chara-chat
+// app): an adjacency list — each row points at its parent via parent_id
+// (null = top level), depth unlimited. No DB foreign keys by design;
+// cycle prevention is validated server-side. Deleting a category
+// reparents its children to the deleted category's parent.
+export const categories = sqliteTable("categories", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  parentId: text("parent_id"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+// Profile ↔ category assignments. A profile may hold several
+// categories; ancestor exclusion applies (when a descendant is
+// assigned, its ancestors are not stored — enforced server-side).
+export const profileCategories = sqliteTable("profile_categories", {
+  profileId: text("profile_id").notNull(),
+  categoryId: text("category_id").notNull(),
+});
+
 // Small key/value store for UI preferences that must survive a reload
 // (e.g. the profile list's display mode and sort order). The artifact
 // runs in a sandboxed iframe where localStorage is denied, so these
@@ -60,21 +80,22 @@ export const uiSettings = sqliteTable("ui_settings", {
 // 参考動画URL and mine the dialogue for tone material), and
 // chara_chat_sync (CR-24: reflect the profile into the chara-chat app
 // discovered in this environment). The SQL column is plain TEXT, so a
-// new kind needs no migration.
+// new kind needs no migration. The kind list is shared with actions.ts
+// so it lives in exactly one place.
+export const GENERATION_KINDS = [
+  "image_generation",
+  "link_summary",
+  "trial_conversation",
+  "profile_apply",
+  "flavor_examples",
+  "video_transcript",
+  "chara_chat_sync",
+] as const;
+
 export const generationRequests = sqliteTable("generation_requests", {
   id: text("id").primaryKey(),
   profileId: text("profile_id"),
-  kind: text("kind", {
-    enum: [
-      "image_generation",
-      "link_summary",
-      "trial_conversation",
-      "profile_apply",
-      "flavor_examples",
-      "video_transcript",
-      "chara_chat_sync",
-    ],
-  }).notNull(),
+  kind: text("kind", { enum: GENERATION_KINDS }).notNull(),
   payload: text("payload").notNull().default("{}"),
   status: text("status", {
     enum: ["pending", "processing", "completed", "failed"],
