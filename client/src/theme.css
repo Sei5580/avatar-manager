@@ -111,3 +111,54 @@ body,
     min-height: 2.25rem;
   }
 }
+
+/* 読み込み中スピナーと、画面・メニュー・確認表示のフェードイン。
+   操作を遅く感じさせない短さ（0.18〜0.2秒）に留める。 */
+@keyframes ui-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes ui-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes ui-spin {
+  to { transform: rotate(360deg); }
+}
+
+.ui-fade-in {
+  animation: ui-fade-in 0.2s ease both;
+}
+
+.ui-pop-in {
+  animation: ui-pop-in 0.18s ease both;
+}
+
+.ui-spinner {
+  animation: ui-spin 0.8s linear infinite;
+}
+
+/* 折りたたみ（details）を開いたとき、中身を短くフェードインさせる。 */
+details[open] > *:not(summary) {
+  animation: ui-fade-in 0.2s ease both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-fade-in,
+  .ui-pop-in,
+  details[open] > *:not(summary) {
+    animation: none;
+  }
+  /* スピナーは読み込み中であること自体の表示なので止めず、ゆっくりにする。 */
+  .ui-spinner {
+    animation-duration: 2.4s;
+  }
+}

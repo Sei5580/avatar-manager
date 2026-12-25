@@ -11,6 +11,46 @@ import jollyImage from "./assets/jolly.jpg";
 
 const FIELDS = actionFields<typeof Actions>();
 
+// 読み込み中・生成中の表示に添える小さなスピナー。色は周りの文字色に
+// 合わせる（currentColor）ので、ボタンの中でもバッジの中でも使える。
+// アニメーション本体は theme.css の .ui-spinner（動きを減らす設定では
+// ゆっくり回る）。
+function Spinner({ size = 16 }: { size?: number }) {
+  return (
+    <span
+      aria-hidden="true"
+      className="ui-spinner inline-block shrink-0 rounded-full"
+      style={{
+        width: size,
+        height: size,
+        border: "2px solid color-mix(in srgb, currentColor 25%, transparent)",
+        borderTopColor: "currentColor",
+      }}
+    />
+  );
+}
+
+// 「読み込み中…」の静止テキストの代わりに使う、スピナー付きの表示。
+function LoadingNote({
+  text = "読み込み中…",
+  className = "",
+}: {
+  text?: string;
+  className?: string;
+}) {
+  return (
+    <p
+      className={`ui-fade-in flex items-center gap-2 text-sm ${className}`}
+      style={{ color: "var(--dim)" }}
+      role="status"
+      aria-live="polite"
+    >
+      <Spinner />
+      {text}
+    </p>
+  );
+}
+
 type Profile = ApiResponse<typeof api, "listProfiles">["profiles"][number];
 type SwitchRequest = ApiResponse<
   typeof api,
@@ -895,7 +935,7 @@ function ImageGenerationPanel({
         <button
           type="button"
           aria-label="画像を生成"
-          className="rounded-lg px-4 py-2 text-sm font-bold text-white shadow-sm transition hover:opacity-90 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
+          className="inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-bold text-white shadow-sm transition hover:opacity-90 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
           style={{ background: "var(--accent)", border: "1.5px solid var(--accent)" }}
           disabled={!elementsFilled || generatePending || generating}
           title={
@@ -905,6 +945,7 @@ function ImageGenerationPanel({
           }
           onClick={onGenerate}
         >
+          {(generating || generatePending) && <Spinner size={14} />}
           {generating ? "生成中…" : generatePending ? "開始中…" : "画像を生成"}
         </button>
         <p className="min-w-0 flex-1 text-xs" style={{ color: "var(--dim)" }}>
@@ -915,7 +956,8 @@ function ImageGenerationPanel({
       </div>
       {generating && (
         <div className="mt-3">
-          <p className="rounded-lg p-3 text-sm font-semibold" style={{ background: "var(--surface-alt)" }} role="status">
+          <p className="ui-fade-in flex items-center gap-2 rounded-lg p-3 text-sm font-semibold" style={{ background: "var(--surface-alt)" }} role="status">
+            <Spinner />
             {generatingNote}
           </p>
           <button
@@ -931,7 +973,7 @@ function ImageGenerationPanel({
         </div>
       )}
       {status === "ready" && (
-        <div className="mt-3" role="status" aria-label="生成プレビュー">
+        <div className="ui-fade-in mt-3" role="status" aria-label="生成プレビュー">
           <p className="text-sm font-bold">{readyNote}</p>
           {previewUrl ? (
             <img
@@ -980,7 +1022,7 @@ function ImageGenerationPanel({
         </div>
       )}
       {status === "failed" && (
-        <div className="mt-3 rounded-lg p-3" style={{ background: "var(--surface-alt)", border: "1.5px solid var(--accent)" }} role="status" aria-label="画像生成の失敗">
+        <div className="ui-fade-in mt-3 rounded-lg p-3" style={{ background: "var(--surface-alt)", border: "1.5px solid var(--accent)" }} role="status" aria-label="画像生成の失敗">
           <p className="text-sm font-bold" style={{ color: "var(--accent)" }}>
             画像の生成に失敗しました
           </p>
@@ -1315,7 +1357,7 @@ function RequestDeleteButton({
     );
   }
   return (
-    <span className="inline-flex flex-wrap items-center gap-2">
+    <span className="ui-pop-in inline-flex flex-wrap items-center gap-2">
       <span className="text-xs font-bold" style={{ color: "var(--accent)" }}>
         本当に削除しますか？
       </span>
@@ -1415,9 +1457,12 @@ function PreparationBadge({ profile, showDetail = false }: { profile: Profile; s
   return (
     <span className="inline-flex max-w-full min-w-0 flex-wrap items-center gap-1">
       <span
-        className="inline-block rounded-full px-2 py-0.5 text-xs font-bold text-white"
+        className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-bold text-white"
         style={{ background: isReady ? "var(--teal)" : needsAttention ? "var(--accent)" : "var(--gold)" }}
       >
+        {!isReady && !needsAttention && !isNotGenerated && (
+          <Spinner size={11} />
+        )}
         {isReady ? "✓ 準備完了" : needsAttention ? "失敗あり" : isNotGenerated ? "未作成" : "作成中"}
       </span>
       {needsAttention && failed.length > 0 && (
@@ -1426,7 +1471,8 @@ function PreparationBadge({ profile, showDetail = false }: { profile: Profile; s
         </span>
       )}
       {!needsAttention && running.length > 0 && (
-        <span className="text-xs" style={{ color: "var(--dim)" }}>
+        <span className="inline-flex items-center gap-1 text-xs" style={{ color: "var(--dim)" }}>
+          <Spinner size={11} />
           生成中: {running.join("・")}
         </span>
       )}
@@ -1540,7 +1586,11 @@ function PreparationChecklist({ profile }: { profile: Profile }) {
     <ul className="mt-2 space-y-1 text-sm">
       {rows.map((r) => (
         <li key={r.label} className="flex flex-wrap items-center gap-2">
-          <span aria-hidden="true">{r.state === "done" && !r.staleChange ? "✓" : r.state === "failed" ? "✕" : r.state === "none" ? "−" : "…"}</span>
+          {r.running ? (
+            <Spinner size={13} />
+          ) : (
+            <span aria-hidden="true">{r.state === "done" && !r.staleChange ? "✓" : r.state === "failed" ? "✕" : r.state === "none" ? "−" : "…"}</span>
+          )}
           <span>{r.label}: {labelFor(r)}</span>
           {r.state === "failed" && (
             <span style={{ color: "var(--accent)" }}>
@@ -2103,11 +2153,12 @@ function AutoGenerationPanel({
         <button
           type="button"
           aria-label="自動生成する"
-          className="rounded-lg px-5 py-2.5 text-sm font-bold text-white disabled:opacity-60"
+          className="inline-flex items-center justify-center gap-2 rounded-lg px-5 py-2.5 text-sm font-bold text-white disabled:opacity-60"
           style={{ background: "var(--accent)" }}
           disabled={disabled || running || starting || previewRunning}
           onClick={onRun}
         >
+          {(starting || running || previewRunning) && <Spinner size={14} />}
           {starting
             ? "開始中…"
             : running || previewRunning
@@ -2139,7 +2190,8 @@ function AutoGenerationPanel({
         </p>
       )}
       {(running || previewRunning) && (
-        <p className="mt-2 text-sm font-semibold" role="status">
+        <p className="ui-fade-in mt-2 flex items-center gap-2 text-sm font-semibold" role="status">
+          <Spinner />
           生成中です。完了するとプレビューが表示されます（まだ保存されていません）。
         </p>
       )}
@@ -2170,7 +2222,7 @@ function AutoGenerationPanel({
       )}
       {hasPreview && (
         <div
-          className="mt-3 rounded-lg p-3"
+          className="ui-fade-in mt-3 rounded-lg p-3"
           style={{
             background: "var(--surface)",
             border: "2px solid var(--teal)",
@@ -2243,7 +2295,7 @@ function AutoGenerationPanel({
                 <p className="flex flex-wrap items-center gap-2 text-sm font-bold">
                   {AUTO_GEN_KIND_LABELS[r.kind]}
                   <span
-                    className="rounded-full px-2 py-0.5 text-xs font-bold text-white"
+                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-bold text-white"
                     style={{
                       background: r.adopted
                         ? "var(--teal)"
@@ -2254,6 +2306,9 @@ function AutoGenerationPanel({
                             : "var(--gold)",
                     }}
                   >
+                    {!r.adopted &&
+                      r.status !== "completed" &&
+                      r.status !== "failed" && <Spinner size={11} />}
                     {r.adopted
                       ? "採用済み"
                       : r.status === "completed"
@@ -2280,7 +2335,8 @@ function AutoGenerationPanel({
                   </p>
                 )}
                 {(r.status === "pending" || r.status === "processing") && (
-                  <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>
+                  <p className="mt-1 flex items-center gap-2 text-sm" style={{ color: "var(--dim)" }}>
+                    <Spinner size={14} />
                     生成中です。完了前に保存してもこの項目は採用されません。完了後にもう一度保存すると採用されます。
                   </p>
                 )}
@@ -2484,7 +2540,7 @@ function PhraseBox({
 
   return (
     <div
-      className="mt-2 rounded-lg p-3"
+      className="ui-fade-in mt-2 rounded-lg p-3"
       style={{ background: "var(--surface-alt)", border: "1.5px solid var(--gold)" }}
     >
       <p className="text-sm font-semibold">
@@ -3929,11 +3985,12 @@ function ProfileCard({
             <button
               type="button"
               aria-label={`${profile.name}に切り替える`}
-              className="flex-1 rounded-lg px-3 py-2 text-sm font-bold text-white disabled:opacity-60"
+              className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg px-3 py-2 text-sm font-bold text-white disabled:opacity-60"
               style={{ background: "var(--accent)" }}
               disabled={switchMut.isPending || profile.pending_switch_count > 0}
               onClick={() => switchMut.mutate()}
             >
+              {switchMut.isPending && <Spinner size={14} />}
               {switchMut.isPending
                 ? "切り替え中…"
                 : profile.pending_switch_count > 0
@@ -4251,11 +4308,12 @@ function FocusView({
                 <button
                   type="button"
                   aria-label={`${profile.name}に切り替える`}
-                  className="flex-1 rounded-lg px-3 py-2.5 text-sm font-bold text-white disabled:opacity-60"
+                  className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg px-3 py-2.5 text-sm font-bold text-white disabled:opacity-60"
                   style={{ background: "var(--accent)" }}
                   disabled={switchMut.isPending || profile.pending_switch_count > 0}
                   onClick={() => switchMut.mutate()}
                 >
+                  {switchMut.isPending && <Spinner size={14} />}
                   {switchMut.isPending
                     ? "切り替え中…"
                     : profile.pending_switch_count > 0
@@ -4426,11 +4484,12 @@ function GridTile({
           <button
             type="button"
             aria-label={`${profile.name}に切り替える`}
-            className="w-full rounded-md px-1 py-1 text-[11px] font-bold whitespace-nowrap text-white disabled:opacity-60 sm:text-xs"
+            className="inline-flex w-full items-center justify-center gap-1 rounded-md px-1 py-1 text-[11px] font-bold whitespace-nowrap text-white disabled:opacity-60 sm:text-xs"
             style={{ background: "var(--accent)" }}
             disabled={switchMut.isPending || switchPending}
             onClick={() => switchMut.mutate()}
           >
+            {switchMut.isPending && <Spinner size={11} />}
             {switchMut.isPending ? "切り替え中…" : switchPending ? "切替待ち" : "切り替え"}
           </button>
         )}
@@ -4454,7 +4513,7 @@ function GridView({
   onPhrase: (phrase: string) => void;
 }) {
   return (
-    <section aria-label="グリッド" className="mt-4">
+    <section aria-label="グリッド" className="ui-fade-in mt-4">
       <div className="grid grid-cols-3 gap-2 sm:grid-cols-5 sm:gap-3">
         {profiles.map((p) => (
           <GridTile
@@ -4716,9 +4775,7 @@ function CharacterRelationsEditor({
         特定の相手に対する関係性・呼び方・接し方を設定します。既定では同席するグループチャットや小説でのみ反映されます。変更は下の保存ボタンで保存されます。
       </p>
       {profilesQuery.isPending || categoriesQuery.isPending ? (
-        <p className="text-sm" style={{ color: "var(--dim)" }}>
-          読み込み中…
-        </p>
+        <LoadingNote />
       ) : (
         <>
           {relations.length === 0 && (
@@ -4829,7 +4886,7 @@ function CharacterRelationsEditor({
                 </div>
                 {confirmDeleteIndex === i && (
                   <div
-                    className="flex flex-wrap items-center gap-2 rounded-lg p-2"
+                    className="ui-pop-in flex flex-wrap items-center gap-2 rounded-lg p-2"
                     style={{
                       background: "var(--surface)",
                       border: "1.5px solid var(--gold)",
@@ -5249,7 +5306,7 @@ function CategoryManagerRow({
         )}
         {confirmingDelete && (
           <div
-            className="mt-2 rounded-lg p-2 text-sm"
+            className="ui-pop-in mt-2 rounded-lg p-2 text-sm"
             style={{ background: "var(--surface-alt)" }}
             role="alert"
           >
@@ -5328,7 +5385,7 @@ function CategoryManager() {
   return (
     <section
       aria-label="カテゴリ管理"
-      className="mt-3 rounded-2xl p-3"
+      className="ui-fade-in mt-3 rounded-2xl p-3"
       style={{ background: "var(--surface)", border: "1.5px solid var(--border)" }}
     >
       <h2 className="font-display text-base font-bold">カテゴリ管理</h2>
@@ -5364,11 +5421,7 @@ function CategoryManager() {
           {error}
         </p>
       )}
-      {categoriesQuery.isPending && (
-        <p className="mt-3 text-sm" style={{ color: "var(--dim)" }}>
-          読み込み中…
-        </p>
-      )}
+      {categoriesQuery.isPending && <LoadingNote className="mt-3" />}
       {categoriesQuery.data && categories.length === 0 && (
         <p className="mt-3 text-sm" style={{ color: "var(--dim)" }}>
           カテゴリはまだありません。上の欄から作れます。
@@ -5423,9 +5476,7 @@ function ProfileCategoryEditor({
       )}
       <div className="mt-3">
         {categoriesQuery.isPending ? (
-          <p className="text-sm" style={{ color: "var(--dim)" }}>
-            読み込み中…
-          </p>
+          <LoadingNote />
         ) : (
           <CategoryTreeCheckboxes
             categories={categories}
@@ -5762,7 +5813,7 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
       </div>
 
       <div
-        className={`${headerMenuOpen ? "flex" : "hidden"} mt-2 flex-col gap-2 sm:flex sm:flex-row sm:flex-wrap sm:items-center`}
+        className={`${headerMenuOpen ? "ui-pop-in flex" : "hidden"} mt-2 flex-col gap-2 sm:flex sm:flex-row sm:flex-wrap sm:items-center`}
       >
         <div className="flex flex-wrap items-center gap-2">
           <div>
@@ -5869,7 +5920,7 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
             {importMenuOpen && (
               <div
                 aria-label="取り込み"
-                className="absolute left-0 top-full z-30 mt-1 flex w-64 max-w-[calc(100vw-2rem)] flex-col gap-1 rounded-xl p-1.5 shadow-lg"
+                className="ui-pop-in absolute left-0 top-full z-30 mt-1 flex w-64 max-w-[calc(100vw-2rem)] flex-col gap-1 rounded-xl p-1.5 shadow-lg"
                 style={{
                   background: "var(--surface)",
                   border: "1px solid var(--border)",
@@ -5997,10 +6048,13 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
       {showImportPhrase && (
         <PhraseBox kind="import" phrase={IMPORT_CURRENT_AVATAR_PHRASE} />
       )}
+      {importMut.isPending && (
+        <LoadingNote text="取り込み中…" className="mt-3" />
+      )}
 
       {showCategoryManager && <CategoryManager />}
 
-      {list.isPending && <p className="mt-6 text-sm">読み込み中…</p>}
+      {list.isPending && <LoadingNote className="mt-10 justify-center" />}
       {list.error && (
         <p className="mt-6 text-sm" style={{ color: "var(--accent)" }}>
           読み込みに失敗しました。再度お試しください。
@@ -6066,7 +6120,7 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
           every other profile (same fixed height, whole-image frame,
           theme color) — it is only marked 使用中 inside the card. */}
       {mode === "list" && shownActive && (
-        <section aria-label="使用中のアバター" className="mt-4">
+        <section aria-label="使用中のアバター" className="ui-fade-in mt-4">
           <ProfileCard
             profile={shownActive}
             onOpen={() => navigate({ kind: "detail", id: shownActive.id })}
@@ -6076,7 +6130,7 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
       )}
 
       {mode === "list" && (
-        <div className="mt-4 space-y-3">
+        <div className="ui-fade-in mt-4 space-y-3">
           {rest.map((p) => (
             <ProfileCard
               key={p.id}
@@ -6303,9 +6357,10 @@ function CharaChatSyncField({
         キャラチャットに反映する
         {loading ? (
           <span
-            className="rounded-full px-2 py-0.5 text-xs font-bold"
+            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-bold"
             style={{ border: "1.5px solid var(--border)", color: "var(--dim)" }}
           >
+            <Spinner size={11} />
             確認中…
           </span>
         ) : available ? (
@@ -6842,7 +6897,7 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
             <div className="space-y-2">
               <p className="text-sm font-semibold">カテゴリ（任意）</p>
               {categoriesQuery.isPending ? (
-                <p className="text-sm" style={{ color: "var(--dim)" }}>読み込み中…</p>
+                <LoadingNote />
               ) : (
                 <CategoryTreeCheckboxes
                   categories={categoriesQuery.data?.categories ?? []}
@@ -6940,7 +6995,7 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
         )}
         {saveError && <p className="text-sm" style={{ color: "var(--accent)" }}>{saveError}</p>}
         <div className="flex flex-wrap gap-2">
-          <button type="button" aria-label="保存する" className="rounded-lg px-5 py-2.5 text-sm font-bold text-white" style={{ background: "var(--accent)" }} disabled={saving || draftGenerating} onClick={() => void save()}>{saving ? "保存中…" : draftGenerating ? "生成中は保存できません" : "保存する"}</button>
+          <button type="button" aria-label="保存する" className="inline-flex items-center justify-center gap-2 rounded-lg px-5 py-2.5 text-sm font-bold text-white" style={{ background: "var(--accent)" }} disabled={saving || draftGenerating} onClick={() => void save()}>{saving && <Spinner size={14} />}{saving ? "保存中…" : draftGenerating ? "生成中は保存できません" : "保存する"}</button>
           <button type="button" aria-label="一覧へ戻る" className="rounded-lg px-4 py-2 text-sm font-bold" style={{ border: "1.5px solid var(--border)", background: "var(--surface-alt)" }} onClick={() => navigate({ kind: "list" })}>一覧へ戻る</button>
         </div>
         <p className="mt-2 text-xs" style={{ color: "var(--dim)" }}>保存後は編集画面へ移動します。切り替えは、一覧のカードから行えます。</p>
@@ -7981,7 +8036,8 @@ function DetailView({
     }
   }
 
-  if (detail.isPending) return <p className="mt-6 text-sm">読み込み中…</p>;
+  if (detail.isPending)
+    return <LoadingNote className="mt-10 justify-center" />;
   if (detail.error || !profile)
     return (
       <p className="mt-6 text-sm" style={{ color: "var(--accent)" }}>
@@ -8158,7 +8214,7 @@ function DetailView({
 
       {confirmBack && isDirty && (
         <div
-          className="mt-3 rounded-lg p-3"
+          className="ui-pop-in mt-3 rounded-lg p-3"
           style={{ background: "var(--surface-alt)", border: "1.5px solid var(--gold)" }}
           role="alert"
         >
@@ -8283,7 +8339,7 @@ function DetailView({
             ) : profile.greeting ? (
               <p className="mt-1 rounded-lg p-3 text-sm whitespace-pre-wrap" style={{ background: "var(--surface-alt)" }}>「{profile.greeting}」</p>
             ) : profile.preparation.greeting === "pending" ? (
-              <p className="mt-1 rounded-lg p-3 text-sm" style={{ background: "var(--surface-alt)", color: "var(--dim)" }}>{greetingRequestOpen ? "挨拶の例を作成中です。完了するとここに表示されます。" : "挨拶の例はまだ作られていません。「自動生成」でプレビューを作り、保存で採用できます。"}</p>
+              <p className="mt-1 flex items-center gap-2 rounded-lg p-3 text-sm" style={{ background: "var(--surface-alt)", color: "var(--dim)" }}>{greetingRequestOpen && <Spinner size={14} />}{greetingRequestOpen ? "挨拶の例を作成中です。完了するとここに表示されます。" : "挨拶の例はまだ作られていません。「自動生成」でプレビューを作り、保存で採用できます。"}</p>
             ) : (
               <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>未設定</p>
             )}
@@ -8291,7 +8347,7 @@ function DetailView({
               <button
                 type="button"
                 aria-label="挨拶の例を再作成する"
-                className="rounded-lg px-3 py-2 text-sm font-semibold"
+                className="inline-flex items-center justify-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold"
                 style={{ border: "1px solid var(--border)" }}
                 disabled={greetingRequestOpen || greetingRegenMut.isPending}
                 onClick={() => {
@@ -8327,6 +8383,9 @@ function DetailView({
                   );
                 }}
               >
+                {(greetingRegenMut.isPending || greetingRequestOpen) && (
+                  <Spinner size={14} />
+                )}
                 {greetingRegenMut.isPending
                   ? "作成中…"
                   : greetingRequestOpen
@@ -8397,7 +8456,7 @@ function DetailView({
         {(profile.background.video_urls ?? []).length > 0 && (
           <div className="mt-3">
             <p className="text-sm font-semibold">参考動画の取り込み</p>
-                <p className="mt-1 text-sm">
+                <p className="mt-1 flex flex-wrap items-center gap-1.5 text-sm">
                   状態:{" "}
                   {profile.preparation.video === "done"
                     ? "完了"
@@ -8410,6 +8469,10 @@ function DetailView({
                       : profile.preparation.video === "failed"
                         ? "失敗"
                         : "対象外"}
+                  {profile.preparation.video === "pending" &&
+                    (profile.open_auto_generation_kinds ?? []).includes(
+                      "video_transcript",
+                    ) && <Spinner size={13} />}
                   {profile.preparation.video === "failed" && (
                     <span style={{ color: "var(--accent)" }}>
                       <FailureReason
@@ -8529,7 +8592,7 @@ function DetailView({
         </button>
         {!profile.is_default &&
           (confirmDelete ? (
-            <>
+            <span className="ui-pop-in inline-flex flex-wrap items-center gap-2">
               <span className="flex items-center text-sm" style={{ color: "var(--accent)" }}>
                 削除しますか？30日間はゴミ箱から戻せます。その後は完全に削除されます。キャラチャット側は消えません。
               </span>
@@ -8552,7 +8615,7 @@ function DetailView({
               >
                 やめる
               </button>
-            </>
+            </span>
           ) : (
             <button
               type="button"
@@ -8691,7 +8754,12 @@ function DetailView({
                   if (file) uploadMut.mutate(file);
                 }}
               />
-              {uploadMut.isPending && <span className="text-sm" style={{ color: "var(--dim)" }}>アップロード中…</span>}
+              {uploadMut.isPending && (
+                <span className="inline-flex items-center gap-2 text-sm" style={{ color: "var(--dim)" }} role="status">
+                  <Spinner size={14} />
+                  アップロード中…
+                </span>
+              )}
             </div>
           </div>
           <div>
@@ -8916,22 +8984,24 @@ function DetailView({
             <button
               type="button"
               aria-label="保存する（次に切り替えたときに反映）"
-              className="rounded-lg px-5 py-2.5 text-sm font-bold"
+              className="inline-flex items-center justify-center gap-2 rounded-lg px-5 py-2.5 text-sm font-bold"
               style={{ border: "2px solid var(--accent)", color: "var(--accent)" }}
               disabled={saveMut.isPending || preview.starting || !form.name.trim()}
               onClick={() => saveMut.mutate(false)}
             >
+              {saveMut.isPending && <Spinner size={14} />}
               {saveMut.isPending ? "保存中…" : "保存する（次に切り替えたときに反映）"}
             </button>
             {profile.is_active && (
               <button
                 type="button"
                 aria-label="保存して今すぐ反映"
-                className="rounded-lg px-5 py-2.5 text-sm font-bold text-white"
+                className="inline-flex items-center justify-center gap-2 rounded-lg px-5 py-2.5 text-sm font-bold text-white"
                 style={{ background: "var(--accent)" }}
                 disabled={saveMut.isPending || preview.starting || !form.name.trim()}
                 onClick={() => saveMut.mutate(true)}
               >
+                {saveMut.isPending && <Spinner size={14} />}
                 {saveMut.isPending ? "保存中…" : "保存して今すぐ反映"}
               </button>
             )}
@@ -9258,7 +9328,7 @@ function TrashView({ navigate }: { navigate: (v: View) => void }) {
           {trashError || "ゴミ箱の読み込みに失敗しました。再度お試しください。"}
         </p>
       )}
-      {trash.isPending && <p className="mt-4 text-sm">読み込み中…</p>}
+      {trash.isPending && <LoadingNote className="mt-6 justify-center" />}
       {trash.data && trash.data.profiles.length === 0 && (
         <p className="mt-4 text-sm" style={{ color: "var(--dim)" }}>
           ゴミ箱は空です。
@@ -9291,7 +9361,7 @@ function TrashView({ navigate }: { navigate: (v: View) => void }) {
                 戻す
               </button>
               {confirmPurge === p.id ? (
-                <>
+                <span className="ui-pop-in inline-flex flex-wrap items-center gap-2">
                   <span className="text-sm" style={{ color: "var(--accent)" }}>
                     完全削除しますか？
                   </span>
@@ -9314,7 +9384,7 @@ function TrashView({ navigate }: { navigate: (v: View) => void }) {
                   >
                     やめる
                   </button>
-                </>
+                </span>
               ) : (
                 <button
                   type="button"
@@ -9374,16 +9444,21 @@ export function App() {
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
       <main className="mx-auto w-full max-w-3xl px-4 pt-4 pb-10">
         {!viewRestored ? (
-          <p className="mt-6 text-sm">読み込み中…</p>
+          <LoadingNote className="mt-16 justify-center" />
         ) : (
-          <>
+          // 画面が切り替わるたびに key が変わって再マウントされ、
+          // 短いフェードインで表示される。
+          <div
+            key={view.kind === "detail" ? `detail:${view.id}` : view.kind}
+            className="ui-fade-in"
+          >
             {view.kind === "list" && <ListView navigate={navigate} />}
             {view.kind === "create" && <CreateView navigate={navigate} />}
             {view.kind === "detail" && (
               <DetailView key={view.id} id={view.id} navigate={navigate} />
             )}
             {view.kind === "trash" && <TrashView navigate={navigate} />}
-          </>
+          </div>
         )}
       </main>
     </div>
