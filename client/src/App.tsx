@@ -1,4 +1,13 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
@@ -398,6 +407,12 @@ type FormState = {
   imageBaseType: "image" | "elements" | "none";
   imageRef: string;
   elements: Elements;
+  // 切り抜き範囲 for the representative image. This app's display
+  // setting only: it is saved through setImageCrop (ui_settings),
+  // never inside the profile JSON (formToData does not carry it),
+  // so exports and the chara-chat handover never include it.
+  // null = unspecified (whole image, top-aligned).
+  imageCrop: ImageCrop | null;
 };
 
 function emptyElements(): Elements {
@@ -483,6 +498,9 @@ function normalizeDraftForm<T extends object>(
   markStyleManual: boolean,
 ): T {
   const raw = { ...(form as Record<string, unknown>) };
+  // Drafts persisted before the crop setting existed carry no
+  // imageCrop; normalize to null so dirty checks stay apples-to-apples.
+  raw.imageCrop = normalizeCrop(raw.imageCrop);
   const legacy = legacyDraftCatchphrase(raw);
   delete raw.speechCatchphrase;
   if (!legacy.trim()) return raw as T;
@@ -536,10 +554,14 @@ function emptyForm(): FormState {
     imageBaseType: "none",
     imageRef: "",
     elements: emptyElements(),
+    imageCrop: null,
   };
 }
 
-function formFromProfile(p: Profile): FormState {
+function formFromProfile(
+  p: Profile,
+  savedCrop: ImageCrop | null = null,
+): FormState {
   return {
     name: p.name,
     summary: p.summary,
@@ -578,6 +600,9 @@ function formFromProfile(p: Profile): FormState {
     imageBaseType: p.image_base.type,
     imageRef: p.image_base.image_ref ?? "",
     elements: normalizeElements(p.image_base.elements),
+    // The crop lives outside the profile (ui_settings); the caller
+    // passes the saved value from getImageCrops.
+    imageCrop: savedCrop ? { ...savedCrop } : null,
   };
 }
 
@@ -778,15 +803,15 @@ function imageSourceLabel(source: string): string {
 // affect neither tone nor a switch).
 const ELEMENTS_CHANGED_NOTE =
   "⚠ 外見の特徴が変わっています。保存だけでは画像は変わりません。画像も変える場合は「画像を生成」を押し、プレビューを採用してください。";
-const ELEMENTS_CHANGED_NOTE_AUTO_ADOPT =
-  "⚠ 外見の特徴が変わっています。保存だけでは画像は作られません。「画像を生成」を押すと、完了時に代表画像になります。";
+const ELEMENTS_CHANGED_NOTE_NO_IMAGE =
+  "⚠ 外見の特徴が変わっています。保存だけでは画像は作られません。「画像を生成」でプレビューを作り、「この画像を代表画像にする」で採用してください。";
 // Saved elements already differ from the elements the representative
 // image was generated from (changed and saved without regenerating).
 const ELEMENTS_IMAGE_MISMATCH_NOTE =
   "⚠ 外見の特徴と代表画像が合っていません。保存だけでは画像は変わりません。画像も変える場合は「画像を生成」を押し、プレビューを採用してください。";
 // Elements are specified but there is no representative image at all.
 const ELEMENTS_NO_IMAGE_NOTE =
-  "⚠ 画像はまだ作られていません。保存だけでは作られません。「画像を生成」を押すと、完了時に代表画像になります。";
+  "⚠ 画像はまだ作られていません。保存だけでは作られません。「画像を生成」でプレビューを作り、「この画像を代表画像にする」で採用してください。";
 
 function ElementsChangedNote({ text = ELEMENTS_CHANGED_NOTE }: { text?: string }) {
   return (
@@ -821,11 +846,6 @@ function elementsFilledOf(elements: Elements): boolean {
   );
 }
 
-function filledElementCountOf(elements: Elements): number {
-  return ELEMENT_DEFS.filter(
-    ({ key }) => key !== "背景" && (elements[key] ?? "").trim().length > 0,
-  ).length;
-}
 
 // Whether two id lists hold the same set (category selection dirty
 // checks compare selections order-insensitively).
@@ -842,7 +862,11 @@ function parseBaselineForm(
 ): FormState | null {
   if (baselineFormJson === null) return null;
   try {
-    return JSON.parse(baselineFormJson) as FormState;
+    const parsed = JSON.parse(baselineFormJson) as FormState;
+    // Baselines persisted before the crop setting existed have no
+    // imageCrop key; treat as unspecified.
+    parsed.imageCrop = normalizeCrop(parsed.imageCrop);
+    return parsed;
   } catch {
     return null;
   }
@@ -884,10 +908,12 @@ function syncDirtyOf(
 
 // The 「画像を生成」 panel that lives next to the element
 // specification on both the create screen (draft generation before
-// the profile exists; saving registers the preview) and the edit
-// screen (preview -> adopt when a representative image exists,
-// auto-adopt on completion when it does not). One component so the
-// button, generating state, preview, failure/retry, and the
+// the profile exists) and the edit screen. Generation is always
+// preview -> adopt: the result becomes the representative image
+// only when 「この画像を代表画像にする」 is pressed (on the create
+// screen that press records the adoption choice and saving registers
+// it), never automatically on completion or on save. One component
+// so the button, generating state, preview, failure/retry, and the
 // stale-elements warning read the same in both places.
 function ImageGenerationPanel({
   status,
@@ -901,13 +927,18 @@ function ImageGenerationPanel({
   generatePending,
   onGenerate,
   onAdopt,
+  adopted = false,
   adoptPending = false,
   onDiscard,
   discardPending = false,
   previewAlt,
+  previewCrop = null,
 }: {
   status: "generating" | "ready" | "failed" | null;
   previewUrl: string | null;
+  // Create screen only: the unsaved 切り抜き範囲, so the preview
+  // shows the result even with the adjustment panel closed.
+  previewCrop?: ImageCrop | null;
   error: string | null;
   elementsFilled: boolean;
   description: string;
@@ -916,9 +947,13 @@ function ImageGenerationPanel({
   generatingNote: string;
   generatePending: boolean;
   onGenerate: () => void;
-  // Edit screen with a representative image only; the create screen
-  // registers the preview on save instead of an adoption tap.
+  // Adoption tap (「この画像を代表画像にする」). On the edit screen it
+  // registers the preview as primary right away; on the create screen
+  // it records the representative choice, applied when saving.
   onAdopt?: () => void;
+  // Create screen: the preview was already adopted as the chosen
+  // representative, so the adopt button reads as done instead.
+  adopted?: boolean;
   adoptPending?: boolean;
   onDiscard: () => void;
   discardPending?: boolean;
@@ -976,12 +1011,18 @@ function ImageGenerationPanel({
         <div className="ui-fade-in mt-3" role="status" aria-label="生成プレビュー">
           <p className="text-sm font-bold">{readyNote}</p>
           {previewUrl ? (
-            <img
-              src={previewUrl}
-              alt={previewAlt}
-              className="mt-2 h-56 w-56 max-w-full rounded-xl object-contain"
+            <div
+              className="relative mt-2 h-56 w-56 max-w-full overflow-hidden rounded-xl"
               style={{ background: "var(--surface-alt)", border: "2px solid var(--gold)" }}
-            />
+            >
+              <CropImage
+                src={previewUrl}
+                alt={previewAlt}
+                crop={previewCrop}
+                mode="contain"
+                lazy={false}
+              />
+            </div>
           ) : (
             <p className="mt-2 text-sm" style={{ color: "var(--accent)" }}>
               プレビュー画像を表示できませんでした。破棄して、もう一度生成してください。
@@ -993,17 +1034,27 @@ function ImageGenerationPanel({
             </p>
           )}
           <div className="mt-2 flex flex-wrap gap-2">
-            {onAdopt && (
-              <button
-                type="button"
-                aria-label="この画像を代表画像にする"
-                className="rounded-lg px-4 py-2 text-sm font-bold text-white disabled:opacity-50"
+            {adopted ? (
+              <span
+                className="inline-flex items-center rounded-lg px-4 py-2 text-sm font-bold text-white"
                 style={{ background: "var(--teal)" }}
-                disabled={adoptPending || discardPending}
-                onClick={onAdopt}
+                role="status"
               >
-                {adoptPending ? "採用中…" : "この画像を代表画像にする"}
-              </button>
+                代表画像になります
+              </span>
+            ) : (
+              onAdopt && (
+                <button
+                  type="button"
+                  aria-label="この画像を代表画像にする"
+                  className="rounded-lg px-4 py-2 text-sm font-bold text-white disabled:opacity-50"
+                  style={{ background: "var(--teal)" }}
+                  disabled={adoptPending || discardPending}
+                  onClick={onAdopt}
+                >
+                  {adoptPending ? "採用中…" : "この画像を代表画像にする"}
+                </button>
+              )
             )}
             <button
               type="button"
@@ -1074,10 +1125,10 @@ function primaryEntryOf(
 }
 
 // Whether the profile has a representative image, mirroring the
-// server's auto-adoption test (hasRepresentativeImage in actions.ts):
-// a displayable effective primary entry, or a renderable image_ref
-// URL. No representative image = a generation auto-adopts on
-// completion; with one, it stays a preview for manual adoption.
+// server's hasRepresentativeImage in actions.ts: a displayable
+// effective primary entry, or a renderable image_ref URL. Used for
+// the crop editor's target and the elements warnings; generation
+// itself is always preview -> adopt, representative or not.
 function hasRepresentativeImage(p: Profile): boolean {
   const ref = p.image_base.image_ref;
   const primary = primaryEntryOf(p);
@@ -1124,6 +1175,548 @@ function primaryThumbSrc(p: Profile): string | null {
   // any real image takes priority above.
   if (p.is_default && p.images.length === 0) return jollyImage;
   return null;
+}
+
+
+// ---------------------------------------------------------------------------
+// 切り抜き範囲 (representative-image crop) + top-aligned default
+// ---------------------------------------------------------------------------
+//
+// Default display: the whole image, top-aligned
+// (object-position: 50% 0%) instead of centered, so a face near the
+// top of a full-body image is cut off less often in cover frames
+// and sits at the top of contain frames.
+//
+// A crop range ({x, y, w, h} normalized to the image) is optional
+// per profile and is THIS APP's display setting only: stored
+// server-side in ui_settings (getImageCrops / setImageCrop), never
+// in the profile JSON, so exports and the chara-chat handover do
+// not carry it. When set, displays show exactly that range,
+// enlarged to fit the frame (the whole range stays visible; any
+// leftover frame space shows the blurred backdrop / tint behind).
+// Replacing the representative image resets it server-side.
+
+type ImageCrop = { x: number; y: number; w: number; h: number };
+
+function normalizeCrop(raw: unknown): ImageCrop | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const row = raw as Record<string, unknown>;
+  const nums = [row.x, row.y, row.w, row.h];
+  if (!nums.every((v) => typeof v === "number" && Number.isFinite(v)))
+    return null;
+  const [rawX = 0, rawY = 0, rawW = 0.05, rawH = 0.05] = nums as number[];
+  const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
+  const x = Math.min(clamp01(rawX), 0.95);
+  const y = Math.min(clamp01(rawY), 0.95);
+  const w = Math.min(Math.max(rawW, 0.05), 1 - x);
+  const h = Math.min(Math.max(rawH, 0.05), 1 - y);
+  const r4 = (v: number) => Math.round(v * 10000) / 10000;
+  return { x: r4(x), y: r4(y), w: r4(w), h: r4(h) };
+}
+
+function cropsEqual(
+  a: ImageCrop | null | undefined,
+  b: ImageCrop | null | undefined,
+): boolean {
+  if (!a || !b) return !a && !b;
+  return a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
+}
+
+// Saved crops for all profiles, loaded once at the app root and
+// shared by every card / tile / detail display. The query cache is
+// updated directly on save / image replacement (see DetailView /
+// CreateView) so a just-saved crop never reads back stale.
+const ImageCropsContext = createContext<Record<string, ImageCrop>>({});
+
+function ImageCropsProvider({ children }: { children: ReactNode }) {
+  const cropsQuery = useQuery({
+    queryKey: ["image-crops"],
+    queryFn: () => api.getImageCrops({}),
+  });
+  return (
+    <ImageCropsContext.Provider value={cropsQuery.data?.crops ?? {}}>
+      {children}
+    </ImageCropsContext.Provider>
+  );
+}
+
+function useProfileCrop(profileId: string): ImageCrop | null {
+  const crops = useContext(ImageCropsContext);
+  return crops[profileId] ?? null;
+}
+
+// Reflect a just-written crop (or its reset) in the shared cache
+// immediately, so displays and the edit form's re-initialization
+// after a save never read the previous value back.
+function setCropCache(
+  queryClient: ReturnType<typeof useQueryClient>,
+  profileId: string,
+  crop: ImageCrop | null,
+): void {
+  queryClient.setQueryData<{ crops: Record<string, ImageCrop> }>(
+    ["image-crops"],
+    (prev) => {
+      const crops = { ...(prev?.crops ?? {}) };
+      if (crop) crops[profileId] = { ...crop };
+      else delete crops[profileId];
+      return { crops };
+    },
+  );
+}
+
+// Natural size of an image, for the crop viewBox. Cached per src
+// (list cards share thumbnail URLs across views).
+const naturalSizeCache = new Map<string, { w: number; h: number }>();
+
+function useNaturalSize(src: string): { w: number; h: number } | null {
+  const [size, setSize] = useState<{ w: number; h: number } | null>(
+    () => naturalSizeCache.get(src) ?? null,
+  );
+  useEffect(() => {
+    const cached = naturalSizeCache.get(src);
+    if (cached) {
+      setSize(cached);
+      return;
+    }
+    let cancelled = false;
+    const img = new Image();
+    img.onload = () => {
+      if (cancelled || !img.naturalWidth || !img.naturalHeight) return;
+      const next = { w: img.naturalWidth, h: img.naturalHeight };
+      naturalSizeCache.set(src, next);
+      setSize(next);
+    };
+    img.src = src;
+    return () => {
+      cancelled = true;
+    };
+  }, [src]);
+  return size;
+}
+
+// One representative image inside its frame (the caller owns the
+// frame: relative, overflow-hidden). With a crop, exactly the crop
+// range is shown, enlarged to fit the frame (SVG viewBox + meet:
+// no distortion, the whole range visible). Without a crop, the
+// whole image is shown top-aligned — object-contain or
+// object-cover per `mode`, both with object-position 50% 0%.
+function CropImage({
+  src,
+  alt,
+  crop,
+  mode,
+  lazy = true,
+  onError,
+}: {
+  src: string;
+  alt: string;
+  crop: ImageCrop | null;
+  mode: "contain" | "cover";
+  lazy?: boolean;
+  onError?: () => void;
+}) {
+  const natural = useNaturalSize(src);
+  if (crop && natural) {
+    return (
+      <svg
+        role="img"
+        aria-label={alt}
+        className="absolute inset-0 h-full w-full"
+        viewBox={`${crop.x * natural.w} ${crop.y * natural.h} ${crop.w * natural.w} ${crop.h * natural.h}`}
+        preserveAspectRatio="xMidYMid meet"
+      >
+        <image href={src} width={natural.w} height={natural.h} onError={onError} />
+      </svg>
+    );
+  }
+  return (
+    <img
+      src={src}
+      alt={alt}
+      loading={lazy ? "lazy" : undefined}
+      decoding="async"
+      onError={onError}
+      className={`absolute inset-0 h-full w-full ${mode === "cover" ? "object-cover" : "object-contain"}`}
+      style={{ objectPosition: "50% 0%" }}
+    />
+  );
+}
+
+// Starting range placed when the 切り抜き範囲 button is pressed
+// with no crop chosen yet: the editor opens straight into range
+// specification (no preset choices), with this top-aligned box
+// ready to drag / resize. 解除 returns to the top-aligned whole.
+const INITIAL_CROP: ImageCrop = { x: 0.1, y: 0, w: 0.8, h: 0.6 };
+
+// Crop-range editor for one representative image (create form's
+// upload / URL / generated preview, and the detail screen's
+// existing representative). Closed by default: the image is shown
+// top-aligned (or at the chosen crop) with just a 切り抜き範囲
+// button; only pressing it opens the adjustment panel, straight
+// into range specification: with no crop yet, INITIAL_CROP is
+// placed so there is a range to adjust right away. In the panel,
+// drag inside the range to move it, drag a corner to resize,
+// drag outside to draw a new range; sliders cover the same
+// adjustments without dragging. The preview frames
+// show the unsaved result exactly as the cards will; saving the
+// form persists it (setImageCrop).
+function CropEditor({
+  src,
+  alt,
+  crop,
+  onChange,
+  previewWhenClosed = true,
+}: {
+  src: string;
+  alt: string;
+  crop: ImageCrop | null;
+  onChange: (crop: ImageCrop | null) => void;
+  // False where the image is already on screen right above (the
+  // detail screen's image grid, the generated-preview panel): the
+  // closed state is then just the button, with no second copy of
+  // the image.
+  previewWhenClosed?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<{
+    mode: "move" | "nw" | "ne" | "sw" | "se" | "new";
+    startX: number;
+    startY: number;
+    orig: ImageCrop;
+  } | null>(null);
+  const [imgError, setImgError] = useState(false);
+  useEffect(() => {
+    setImgError(false);
+    // A newly given image starts closed — shown top-aligned first,
+    // adjustment only when the 切り抜き範囲 button is pressed.
+    setOpen(false);
+  }, [src]);
+
+  const posOf = (e: ReactPointerEvent<HTMLDivElement>): { x: number; y: number } | null => {
+    const rect = boxRef.current?.getBoundingClientRect();
+    if (!rect || rect.width === 0 || rect.height === 0) return null;
+    return {
+      x: Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width)),
+      y: Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height)),
+    };
+  };
+
+  const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const pos = posOf(e);
+    if (!pos) return;
+    const handle = (e.target as HTMLElement).dataset?.cropHandle;
+    let mode: "move" | "nw" | "ne" | "sw" | "se" | "new";
+    let orig: ImageCrop;
+    if (crop && (handle === "nw" || handle === "ne" || handle === "sw" || handle === "se")) {
+      mode = handle;
+      orig = crop;
+    } else if (
+      crop &&
+      pos.x >= crop.x &&
+      pos.x <= crop.x + crop.w &&
+      pos.y >= crop.y &&
+      pos.y <= crop.y + crop.h
+    ) {
+      mode = "move";
+      orig = crop;
+    } else {
+      mode = "new";
+      orig = { x: pos.x, y: pos.y, w: 0.05, h: 0.05 };
+      onChange(normalizeCrop(orig));
+    }
+    dragRef.current = { mode, startX: pos.x, startY: pos.y, orig };
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    e.preventDefault();
+  };
+
+  const onPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const pos = posOf(e);
+    if (!pos) return;
+    const dx = pos.x - drag.startX;
+    const dy = pos.y - drag.startY;
+    const o = drag.orig;
+    let next: ImageCrop;
+    if (drag.mode === "move") {
+      next = {
+        ...o,
+        x: Math.min(1 - o.w, Math.max(0, o.x + dx)),
+        y: Math.min(1 - o.h, Math.max(0, o.y + dy)),
+      };
+    } else if (drag.mode === "new") {
+      next = {
+        x: Math.min(drag.startX, pos.x),
+        y: Math.min(drag.startY, pos.y),
+        w: Math.max(0.05, Math.abs(pos.x - drag.startX)),
+        h: Math.max(0.05, Math.abs(pos.y - drag.startY)),
+      };
+    } else {
+      let { x, y, w, h } = o;
+      if (drag.mode === "se" || drag.mode === "ne") w = o.w + dx;
+      if (drag.mode === "sw" || drag.mode === "nw") {
+        x = o.x + dx;
+        w = o.w - dx;
+      }
+      if (drag.mode === "se" || drag.mode === "sw") h = o.h + dy;
+      if (drag.mode === "ne" || drag.mode === "nw") {
+        y = o.y + dy;
+        h = o.h - dy;
+      }
+      // Keep the opposite edge fixed when a side hits the minimum.
+      if (w < 0.05) {
+        if (drag.mode === "sw" || drag.mode === "nw") x = o.x + o.w - 0.05;
+        w = 0.05;
+      }
+      if (h < 0.05) {
+        if (drag.mode === "ne" || drag.mode === "nw") y = o.y + o.h - 0.05;
+        h = 0.05;
+      }
+      next = { x, y, w, h };
+    }
+    const normalized = normalizeCrop(next);
+    if (normalized) onChange(normalized);
+  };
+
+  const endDrag = () => {
+    dragRef.current = null;
+  };
+
+  const slider = (
+    label: string,
+    value: number,
+    max: number,
+    apply: (v: number) => ImageCrop,
+  ) => (
+    <label className="flex items-center gap-2 text-xs">
+      <span className="w-14 shrink-0 font-semibold">{label}</span>
+      <input
+        type="range"
+        min={0}
+        max={Math.max(0.01, max)}
+        step={0.01}
+        value={Math.min(value, max)}
+        aria-label={`切り抜き範囲の${label}`}
+        className="min-w-0 flex-1"
+        onChange={(e) => {
+          const normalized = normalizeCrop(apply(Number(e.target.value)));
+          if (normalized) onChange(normalized);
+        }}
+      />
+      <span className="w-10 shrink-0 text-right" style={{ color: "var(--dim)" }}>
+        {Math.round(value * 100)}%
+      </span>
+    </label>
+  );
+
+  if (!open) {
+    return (
+      <div aria-label="切り抜き範囲の設定">
+        {previewWhenClosed &&
+          (imgError ? (
+            <p className="text-sm" style={{ color: "var(--accent)" }}>
+              画像を表示できませんでした。URLやファイルを確認してください。
+            </p>
+          ) : (
+            <div
+              className="relative h-44 w-44 max-w-full overflow-hidden rounded-xl"
+              style={{
+                background: "var(--surface-alt)",
+                border: "1.5px solid var(--border)",
+              }}
+            >
+              <CropImage
+                src={src}
+                alt={alt}
+                crop={crop}
+                mode="contain"
+                lazy={false}
+                onError={() => setImgError(true)}
+              />
+            </div>
+          ))}
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            aria-label="切り抜き範囲を調整する"
+            aria-expanded={false}
+            className="rounded-lg px-3 py-1.5 text-sm font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98]"
+            style={{
+              border: "1.5px solid var(--border)",
+              background: "var(--surface-alt)",
+            }}
+            onClick={() => {
+              if (!crop) onChange({ ...INITIAL_CROP });
+              setOpen(true);
+            }}
+          >
+            切り抜き範囲
+          </button>
+          <span className="text-xs" style={{ color: "var(--dim)" }}>
+            {crop ? "指定した範囲で表示中" : "上寄せで表示中"}
+          </span>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="ui-fade-in rounded-xl p-3"
+      style={{ background: "var(--surface)", border: "1.5px solid var(--border)" }}
+      aria-label="切り抜き範囲の設定"
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <p className="text-sm font-bold">切り抜き範囲</p>
+        <button
+          type="button"
+          aria-label="切り抜き範囲の調整を閉じる"
+          aria-expanded={true}
+          className="ml-auto rounded-lg px-3 py-1.5 text-xs font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98]"
+          style={{
+            border: "1.5px solid var(--border)",
+            background: "var(--surface-alt)",
+          }}
+          onClick={() => setOpen(false)}
+        >
+          閉じる
+        </button>
+      </div>
+      <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>
+        ドラッグで移動、四隅で大きさ変更、外側をドラッグで新しい範囲が描けます。
+        この設定はこのアプリの中だけに保存されます。
+      </p>
+      <div className="mt-2 flex flex-wrap gap-1.5">
+        <button
+          type="button"
+          aria-label="切り抜き範囲を解除する"
+          aria-pressed={crop === null}
+          className="rounded-full px-2.5 py-1 text-xs font-semibold shadow-sm transition hover:opacity-90 active:scale-[0.98]"
+          style={{
+            border: "1.5px solid var(--border)",
+            background: crop === null ? "var(--accent)" : "var(--surface)",
+            color: crop === null ? "var(--accent-ink)" : "var(--text)",
+          }}
+          onClick={() => onChange(null)}
+        >
+          解除（上寄せで全体）
+        </button>
+      </div>
+      {imgError ? (
+        <p className="mt-2 text-sm" style={{ color: "var(--accent)" }}>
+          画像を表示できませんでした。URLやファイルを確認してください。スライダーでの範囲指定は使えます。
+        </p>
+      ) : (
+        <div className="mt-2 flex flex-wrap items-start gap-3">
+          <div
+            ref={boxRef}
+            className="relative max-w-full touch-none overflow-hidden rounded-xl select-none"
+            style={{
+              width: "fit-content",
+              background: "var(--surface-alt)",
+              border: "1.5px solid var(--border)",
+              cursor: crop ? "move" : "crosshair",
+            }}
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={endDrag}
+            onPointerCancel={endDrag}
+          >
+            <img
+              src={src}
+              alt={alt}
+              draggable={false}
+              className="block max-h-80 max-w-full"
+              onError={() => setImgError(true)}
+            />
+            {crop && (
+              <div
+                aria-hidden="true"
+                className="absolute"
+                style={{
+                  left: `${crop.x * 100}%`,
+                  top: `${crop.y * 100}%`,
+                  width: `${crop.w * 100}%`,
+                  height: `${crop.h * 100}%`,
+                  border: "2px solid var(--accent)",
+                  background:
+                    "color-mix(in srgb, var(--accent) 14%, transparent)",
+                  boxShadow: "0 0 0 9999px rgba(0, 0, 0, 0.35)",
+                }}
+              >
+                {(["nw", "ne", "sw", "se"] as const).map((corner) => (
+                  <span
+                    key={corner}
+                    data-crop-handle={corner}
+                    className="absolute h-5 w-5 rounded-full"
+                    style={{
+                      background: "var(--accent)",
+                      border: "2px solid var(--surface)",
+                      cursor:
+                        corner === "nw" || corner === "se"
+                          ? "nwse-resize"
+                          : "nesw-resize",
+                      ...(corner === "nw"
+                        ? { left: -10, top: -10 }
+                        : corner === "ne"
+                          ? { right: -10, top: -10 }
+                          : corner === "sw"
+                            ? { left: -10, bottom: -10 }
+                            : { right: -10, bottom: -10 }),
+                    }}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+          <div className="space-y-2">
+            <div>
+              <p className="text-xs font-semibold" style={{ color: "var(--dim)" }}>
+                リスト、グリッド表示プレビュー
+              </p>
+              <div
+                className="relative mt-1 h-24 w-24 overflow-hidden rounded-xl"
+                style={{
+                  background: "var(--surface-alt)",
+                  border: "1.5px solid var(--border)",
+                }}
+              >
+                <CropImage src={src} alt={alt} crop={crop} mode="contain" lazy={false} />
+              </div>
+            </div>
+            <div>
+              <p className="text-xs font-semibold" style={{ color: "var(--dim)" }}>
+                フォーカス表示プレビュー
+              </p>
+              <div
+                className="relative mt-1 h-[4.5rem] w-40 overflow-hidden rounded-xl"
+                style={{
+                  background: "var(--surface-alt)",
+                  border: "1.5px solid var(--border)",
+                }}
+              >
+                <CropImage src={src} alt={alt} crop={crop} mode="contain" lazy={false} />
+              </div>
+            </div>
+            <p className="text-xs" style={{ color: "var(--dim)" }}>
+              {crop
+                ? "指定した範囲が映ります。保存するまでは未反映です。"
+                : "未指定：全体を上寄せで表示します。"}
+            </p>
+          </div>
+        </div>
+      )}
+      {crop && (
+        <div className="mt-3 grid max-w-md gap-1.5">
+          {slider("横位置", crop.x, 1 - crop.w, (v) => ({ ...crop, x: v }))}
+          {slider("縦位置", crop.y, 1 - crop.h, (v) => ({ ...crop, y: v }))}
+          {slider("幅", crop.w, 1 - crop.x, (v) => ({ ...crop, w: v }))}
+          {slider("高さ", crop.h, 1 - crop.y, (v) => ({ ...crop, h: v }))}
+        </div>
+      )}
+    </div>
+  );
 }
 
 // CR-23: a YouTube playlist URL (youtube.com/playlist?list=…) can be a
@@ -2168,15 +2761,14 @@ function AutoGenerationPanel({
                 : "自動生成"}
         </button>
         <p className="min-w-0 flex-1 text-sm">
-          参考リンクのまとめ・挨拶の例・口調・反応・振る舞いの特徴・参考動画の取り込みを、必要なものだけまとめて生成し、プレビュー表示します。
-          <span className="font-semibold">
-            採用するには保存が必要です。
-          </span>
+          入力情報から口調や振る舞いを自動生成し、プレビュー表示します。
         </p>
       </div>
-      <p className="mt-1.5 text-xs" style={{ color: "var(--dim)" }}>
-        {note}
-      </p>
+      {note && (
+        <p className="mt-1.5 text-xs" style={{ color: "var(--dim)" }}>
+          {note}
+        </p>
+      )}
       {notGeneratedLabels.length > 0 && !running && !previewRunning && (
         <p
           className="mt-2 rounded-lg px-3 py-2 text-sm font-bold"
@@ -2362,17 +2954,26 @@ function AvatarTile({
   size: number;
 }) {
   const src = primaryThumbSrc(profile);
+  const crop = useProfileCrop(profile.id);
   const color = profile.theme_color || DEFAULT_THEME_COLOR;
   if (src) {
     return (
-      <img
-        src={src}
-        alt={`${profile.name}の画像`}
-        loading="lazy"
-        decoding="async"
-        className="shrink-0 rounded-xl object-cover"
-        style={{ width: size, height: size, border: `2px solid ${color}` }}
-      />
+      <div
+        className="relative shrink-0 overflow-hidden rounded-xl"
+        style={{
+          width: size,
+          height: size,
+          border: `2px solid ${color}`,
+          background: `color-mix(in srgb, ${color} 12%, var(--surface-alt))`,
+        }}
+      >
+        <CropImage
+          src={src}
+          alt={`${profile.name}の画像`}
+          crop={crop}
+          mode="cover"
+        />
+      </div>
     );
   }
   return (
@@ -2415,6 +3016,7 @@ function CardAvatarImage({
   size: number;
 }) {
   const src = primaryThumbSrc(profile);
+  const crop = useProfileCrop(profile.id);
   const color = profile.theme_color || DEFAULT_THEME_COLOR;
   if (src) {
     return (
@@ -2431,6 +3033,7 @@ function CardAvatarImage({
           src={src}
           alt={`${profile.name}の画像`}
           blurClass="blur-lg"
+          crop={crop}
         />
       </div>
     );
@@ -2947,12 +3550,9 @@ function FlavorTraitsEditor({
 function ElementsEditor({
   elements,
   onChange,
-  disabled = false,
 }: {
   elements: Elements;
   onChange: (e: Elements) => void;
-  // 画像URL指定中は外見の特徴を使えない（相互排他）。
-  disabled?: boolean;
 }) {
   // Only filled items (plus ones the user explicitly added) are expanded;
   // the rest stay behind 「＋項目を追加」 chips so the editor stays short.
@@ -2996,7 +3596,6 @@ function ElementsEditor({
                 style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
                 rows={3}
                 value={value}
-                disabled={disabled}
                 maxLength={1000}
                 placeholder="例: 背中に白い天使の翼、左手首に黒いシュシュ"
                 onChange={(e) => update(key, e.target.value)}
@@ -3013,7 +3612,6 @@ function ElementsEditor({
               {key !== "画風" && !value.trim() && (
                 <button
                   type="button"
-                  disabled={disabled}
                   aria-label={`${label}の項目を閉じる`}
                   className="rounded-full px-2 py-0.5 text-xs font-semibold"
                   style={{ border: "1px solid var(--border)", background: "var(--surface)" }}
@@ -3034,7 +3632,6 @@ function ElementsEditor({
                 <button
                   key={preset}
                   type="button"
-                  disabled={disabled}
                   aria-label={`${label}を「${preset}」にする`}
                   aria-pressed={value === preset}
                   className="rounded-full px-2.5 py-1 text-xs"
@@ -3055,7 +3652,6 @@ function ElementsEditor({
               className="mt-1.5 w-full rounded-lg px-3 py-2 text-sm"
               style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
               value={value}
-              disabled={disabled}
               placeholder="候補から選ぶか、自由に入力"
               onChange={(e) => update(key, e.target.value)}
             />
@@ -3063,7 +3659,7 @@ function ElementsEditor({
         );
   };
   return (
-    <div className={`space-y-4 ${disabled ? "opacity-50" : ""}`}>
+    <div className="space-y-4">
       {visibleRest.length === 0 && (
         <p className="text-sm" style={{ color: "var(--dim)" }}>
           画風以外は、指定したい項目だけ追加できます。
@@ -3078,9 +3674,8 @@ function ElementsEditor({
               <button
                 key={key}
                 type="button"
-                disabled={disabled}
                 aria-label={`${label}の項目を追加`}
-                className="rounded-full px-2.5 py-1 text-xs font-semibold shadow-sm transition hover:opacity-90 active:scale-[0.98] disabled:cursor-not-allowed"
+                className="rounded-full px-2.5 py-1 text-xs font-semibold shadow-sm transition hover:opacity-90 active:scale-[0.98]"
                 style={{ border: "1.5px dashed var(--border)", background: "var(--surface-alt)" }}
                 onClick={() => setAdded((prev) => new Set(prev).add(key))}
               >
@@ -3121,7 +3716,6 @@ function ProfileFormFields({
   setForm,
   showOptional,
   onToggleOptional,
-  hasImage = false,
   backgroundRegenNote = false,
   appearanceSlot,
   categorySlot,
@@ -3129,10 +3723,10 @@ function ProfileFormFields({
   optionsSlot,
   imageUrl,
   onImageUrlChange,
-  editImageUrlInput,
-  uploadSelected = false,
-  imageTab,
-  onImageTabChange,
+  isEditAppearance = false,
+  imageUrlExtra,
+  imageUrlIsRepresentative = false,
+  representativeNote,
   elementsNote,
   elementsChanged = false,
   elementsChangedNote,
@@ -3143,7 +3737,6 @@ function ProfileFormFields({
   setForm: (f: FormState) => void;
   showOptional?: boolean;
   onToggleOptional?: () => void;
-  hasImage?: boolean;
   // CR-32: edit form only — under the 人物設定 text field, note that
   // a changed text is re-created into the auto-input fields by the
   // 「自動生成」 button (saving alone does not regenerate).
@@ -3157,28 +3750,24 @@ function ProfileFormFields({
   // 直下、折りたたみの中に置く。
   relationsSlot?: ReactNode;
   optionsSlot?: ReactNode;
-  // 画像URL指定は参考資料セクションに置く（作成画面のみが渡す。編集画面
-  // では画像の追加・差し替えは詳細画面側の既存UIが担うため渡さない）。
-  // 相互排他: 画像URL入力中はアップロード／外見の特徴の両タブと入力を
-  // 非活性にし、アップロード選択中または外見の特徴入力中は画像URL欄を
-  // 非活性にする。排他判定はタブの選択ではなく実際に値があるかで行う。
+  // 画像の入力（アップロード／外見の特徴／画像URL）に排他はない:
+  // 全部同時に入力でき、代表画像は最後に「代表にする」と選んだ
+  // ものになる（何も選ばなければアップロード→URLの順で最初に
+  // 用意された画像）。画像URL欄は作成画面のみが渡し、「見た目」
+  // の中に置く（編集画面では画像の追加・代表切替は詳細画面側の
+  // 「アバター画像」ブロックが担うため渡さない）。
   imageUrl?: string;
   onImageUrlChange?: (v: string) => void;
-  // 編集画面の「画像を追加（URL）」欄の入力値（詳細画面側の既存UIが担う
-  // ため、参考資料セクションには欄を出さない）。編集画面ではアップロード
-  // 追加は常に許可し、外見の特徴とURL追加だけを競合させない: URL入力中は
-  // 外見の特徴の入力を非活性にする（タブ自体は切り替えられる）。逆向き
-  // （外見の特徴入力中はURL追加を非活性）は詳細画面側で判定する。
-  editImageUrlInput?: string;
-  uploadSelected?: boolean;
-  // 画像指定は「アップロード」「外見の特徴」のタブで選ぶ。作成画面は
-  // 保存時の画像モードと連動させるため controlled で渡し、編集画面は
-  // 未設定（内部状態）。初期選択は、外見の特徴に値があり画像が無い場合
-  // のみ「外見の特徴」、それ以外は「アップロード」。タブを切り替えても
-  // 入力済みの値（選択ファイル・要素入力）は保持される。
-  imageTab?: "upload" | "elements";
-  onImageTabChange?: (tab: "upload" | "elements") => void;
-  // 外見の特徴タブの補足（作成画面のみ）。
+  // 編集画面: アップロード／URL追加は詳細画面側にあるので、ここ
+  // では外見の特徴だけを出す。
+  isEditAppearance?: boolean;
+  // 画像URL欄の下に置く追加UI（作成画面の代表選択ボタン等）。
+  imageUrlExtra?: ReactNode;
+  // URL画像が代表になる場合だけ切り抜き調整を出す（切り抜きは
+  // 代表画像にだけ付く）。
+  imageUrlIsRepresentative?: boolean;
+  // 代表画像の決まり方の小さな表示（作成画面のみ）。
+  representativeNote?: string;
   elementsNote?: string;
   // 外見の特徴が保存済みの内容と違う／代表画像とずれているとき、
   // 外見の特徴の直上に「保存／切替申請では画像は変わらない」警告を
@@ -3201,38 +3790,13 @@ function ProfileFormFields({
   const set = (patch: Partial<FormState>) => setForm({ ...form, ...patch });
   const inputCls = "w-full rounded-lg px-3 py-2 text-sm";
   const inputStyle = { background: "var(--surface)", border: "1px solid var(--border)" };
-  const filledElementCount = filledElementCountOf(form.elements);
-  const elementsFilled = filledElementCount > 0;
-  const [internalImageTab, setInternalImageTab] = useState<"upload" | "elements">(
-    elementsFilled && !hasImage ? "elements" : "upload",
-  );
-  const activeImageTab = imageTab ?? internalImageTab;
-  const selectImageTab = (tab: "upload" | "elements") => {
-    setInternalImageTab(tab);
-    onImageTabChange?.(tab);
-  };
   const imageUrlSpecified = (imageUrl ?? "").trim().length > 0;
-  const editImageUrlSpecified = (editImageUrlInput ?? "").trim().length > 0;
-  // 編集画面で外見の特徴とURL入力の両方に値がある状態（未保存の要素クリア後に
-  // アップロードして保存済み要素が戻る等）では、どちらも消せなくならない
-  // よう外見の特徴は活性のままにする。URL追加ボタン側は詳細画面で止める。
-  const editElementsDisabled = editImageUrlSpecified && !elementsFilled;
-  const elementsDisabled = imageUrlSpecified || editElementsDisabled;
-  // Edit screen: image add/replace lives in the detail screen's own
-  // 「アバター画像」 block (upload always allowed), so there is no upload
-  // tab here — only the elements editor is shown.
-  const isEditAppearance = editImageUrlInput !== undefined;
-  const imageUrlDisabled = uploadSelected || elementsFilled;
-  const elementsDescription = imageUrlSpecified
-    ? "画像URLを指定しているため使えません。"
-    : editElementsDisabled
-      ? "URLで画像を追加しようとしているため使えません。どちらか一方だけ使えます。"
-      : (elementsNote ??
-        "下の「画像を生成」で、この指定から新しい画像を作れます。保存だけでは画像は変わりません。");
+  const elementsDescription =
+    elementsNote ??
+    "下の「画像を生成」で、この指定から新しい画像を作れます。保存だけでは画像は変わりません。";
   const refCount =
     form.bgLinks.filter((l) => l.trim()).length +
-    form.bgVideoUrls.filter((l) => l.trim()).length +
-    (imageUrlSpecified ? 1 : 0);
+    form.bgVideoUrls.filter((l) => l.trim()).length;
   return (
     <div className="space-y-6">
       {/* 1. キャラクター設定（手動入力・デフォルトで展開、畳める） */}
@@ -3323,67 +3887,71 @@ function ProfileFormFields({
         </div>
         <div>
           <label htmlFor="f-portrayal-focus" className="text-sm font-semibold">演じる時期・状況（任意）</label>
-          <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>指定すると、その姿・状況に合う設定を中心に作ります。合う設定がなければ全体から作ります。</p>
+          <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>指定すると、その姿・状況に合う設定を中心に作ります。</p>
           <textarea id="f-portrayal-focus" className={`${inputCls} mt-1.5`} style={inputStyle} rows={2} value={form.portrayalFocus} maxLength={2000} placeholder="例: 中学生の時のみ／闇落ちした状態／もしも〜だったら、など" onChange={(e) => set({ portrayalFocus: e.target.value })} />
         </div>
         {categorySlot}
         <div className="space-y-3">
           <p className="font-display text-base font-bold">見た目</p>
-          {!isEditAppearance && (
-          <div>
-            <div role="tablist" aria-label="画像の決め方" className="flex gap-1 rounded-lg p-1" style={{ background: "var(--surface-alt)", border: "1px solid var(--border)" }}>
-              {(
-                [
-                  { tab: "upload" as const, label: "アップロード", badge: uploadSelected ? "選択済み" : null },
-                  { tab: "elements" as const, label: "外見の特徴", badge: elementsFilled ? `入力済み（${filledElementCount}項目）` : null },
-                ]
-              ).map(({ tab, label, badge }) => (
-                <button
-                  key={tab}
-                  type="button"
-                  role="tab"
-                  aria-label={label}
-                  aria-selected={activeImageTab === tab}
-                  disabled={imageUrlSpecified}
-                  className="flex min-h-9 flex-1 flex-wrap items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-bold transition disabled:cursor-not-allowed disabled:opacity-50"
-                  style={{
-                    background: activeImageTab === tab ? "var(--accent)" : "transparent",
-                    color: activeImageTab === tab ? "var(--accent-ink)" : "var(--text)",
-                  }}
-                  onClick={() => selectImageTab(tab)}
-                >
-                  {label}
-                  {badge && (
-                    <span className="rounded-full px-2 py-0.5 text-xs font-bold text-white" style={{ background: "var(--teal)" }}>
-                      {badge}
-                    </span>
-                  )}
-                </button>
-              ))}
-            </div>
-            {imageUrlSpecified && (
-              <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
-                画像URLを指定しているため使えません。
-              </p>
-            )}
-          </div>
+          {representativeNote && (
+            <p className="text-xs" style={{ color: "var(--dim)" }}>
+              {representativeNote}
+            </p>
           )}
-          {!isEditAppearance && activeImageTab === "upload" ? (
-            appearanceSlot ?? (
+          {!isEditAppearance &&
+            (appearanceSlot ?? (
               <p className="text-sm" style={{ color: "var(--dim)" }}>
                 画像の追加・差し替えは、上の「アバター画像」から行えます。
               </p>
-            )
-          ) : (
-            <fieldset className="space-y-3">
-              <legend className="text-sm font-semibold">外見の特徴</legend>
-              <p className="text-xs" style={{ color: "var(--dim)" }}>
-                {elementsDescription}
+            ))}
+          <fieldset className="space-y-3">
+            <legend className="text-sm font-semibold">外見の特徴</legend>
+            <p className="text-xs" style={{ color: "var(--dim)" }}>
+              {elementsDescription}
+            </p>
+            {elementsChanged && <ElementsChangedNote text={elementsChangedNote} />}
+            <ElementsEditor elements={form.elements} onChange={(elements) => set({ elements })} />
+            {elementsSlot}
+          </fieldset>
+          {onImageUrlChange && (
+            <div>
+              <label htmlFor="f-imgurl" className="text-sm font-semibold">画像URL（任意）</label>
+              <input
+                id="f-imgurl"
+                {...FIELDS.addImageByUrl.url}
+                aria-label="画像URL（任意）"
+                className={`${inputCls} mt-1`}
+                style={inputStyle}
+                value={imageUrl ?? ""}
+                placeholder="https://…"
+                onChange={(e) => onImageUrlChange(e.target.value)}
+              />
+              <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
+                アップロード・外見の特徴と併用できます。用意した画像はすべて保存され、代表画像は最後に「代表にする」と選んだものになります。
               </p>
-              {elementsChanged && <ElementsChangedNote text={elementsChangedNote} />}
-              <ElementsEditor elements={form.elements} disabled={elementsDisabled} onChange={(elements) => set({ elements })} />
-              {elementsSlot}
-            </fieldset>
+              {imageUrlExtra}
+              {imageUrlSpecified &&
+                (imageUrlIsRepresentative ? (
+                  <div className="mt-2">
+                    <CropEditor
+                      src={(imageUrl ?? "").trim()}
+                      alt="URLで指定した画像のプレビュー"
+                      crop={form.imageCrop}
+                      onChange={(imageCrop) => set({ imageCrop })}
+                    />
+                  </div>
+                ) : (
+                  <div className="relative mt-2 h-44 w-44 max-w-full overflow-hidden rounded-xl" style={{ background: "var(--surface-alt)", border: "1.5px solid var(--border)" }}>
+                    <CropImage
+                      src={(imageUrl ?? "").trim()}
+                      alt="URLで指定した画像のプレビュー"
+                      crop={null}
+                      mode="contain"
+                      lazy={false}
+                    />
+                  </div>
+                ))}
+            </div>
           )}
           <fieldset className="space-y-3">
             <legend className="text-sm font-semibold">カードの色</legend>
@@ -3498,17 +4066,6 @@ function ProfileFormFields({
             {toneOpen ? "▲" : "▼"}
           </span>
         </button>
-        <p
-          className="rounded-lg px-3 py-2 text-sm font-bold"
-          style={{
-            background: "color-mix(in srgb, var(--gold) 16%, var(--surface))",
-            border: "1.5px solid var(--gold)",
-            color: "var(--text)",
-          }}
-        >
-          人物設定から「自動生成」で作れます（プレビュー表示、保存で採用）。手で直すこともできます。
-          <span className="font-semibold">手で直した項目は上書きされません。</span>
-        </p>
         {toneOpen && (
         <div className="space-y-4">
         <fieldset className="space-y-3">
@@ -3680,28 +4237,6 @@ function ProfileFormFields({
             <p className="text-xs" style={{ color: "var(--dim)" }}>
               参考資料・参考動画は「自動生成」の材料に使われます。空欄でも保存できます。
             </p>
-            {onImageUrlChange && (
-              <div>
-                <label htmlFor="f-imgurl" className="text-sm font-semibold">画像URL（任意）</label>
-                <input
-                  id="f-imgurl"
-                  {...FIELDS.addImageByUrl.url}
-                  aria-label="画像URL（任意）"
-                  className={`${inputCls} mt-1 ${imageUrlDisabled ? "opacity-50" : ""}`}
-                  style={inputStyle}
-                  value={imageUrl ?? ""}
-                  placeholder="https://…"
-                  disabled={imageUrlDisabled}
-                  onChange={(e) => onImageUrlChange(e.target.value)}
-                />
-                <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
-                  アップロード・外見の特徴とは併用できません。
-                </p>
-                {imageUrlSpecified && (
-                  <img src={(imageUrl ?? "").trim()} alt="URLで指定した画像のプレビュー" className="mt-2 h-32 w-32 rounded-xl object-contain" style={{ background: "var(--surface-alt)" }} onError={(e) => { (e.target as HTMLImageElement).style.display = "none"; }} />
-                )}
-              </div>
-            )}
             <div>
               <span className="text-sm font-semibold">参考リンク（複数可）</span>
               {form.bgLinks.length === 0 && (
@@ -3801,11 +4336,16 @@ function FramedImage({
   alt,
   blurClass,
   lazy = true,
+  crop = null,
 }: {
   src: string;
   alt: string;
   blurClass: string;
   lazy?: boolean;
+  // 切り抜き範囲: when set, exactly that range is shown enlarged
+  // over the blurred backdrop; when null, the whole image is shown
+  // top-aligned (object-position 50% 0%) so faces cut off less.
+  crop?: ImageCrop | null;
 }) {
   return (
     <>
@@ -3817,13 +4357,7 @@ function FramedImage({
         decoding="async"
         className={`absolute inset-0 h-full w-full scale-110 object-cover opacity-40 ${blurClass}`}
       />
-      <img
-        src={src}
-        alt={alt}
-        loading={lazy ? "lazy" : undefined}
-        decoding="async"
-        className="relative h-full w-full object-contain"
-      />
+      <CropImage src={src} alt={alt} crop={crop} mode="contain" lazy={lazy} />
     </>
   );
 }
@@ -3858,24 +4392,44 @@ function DefaultBadge({ compact = false }: { compact?: boolean }) {
   );
 }
 
-// The switch / pin mutations every card shape shares (list card,
-// focus view, grid tile): requestSwitch shows the canned phrase via
-// onPhrase (CR-04); both refresh the profile list on success and
-// report failures through the caller's error state.
+// The switch / apply / pin mutations every card shape shares (list
+// card, focus view, grid tile): requestSwitch and requestProfileApply
+// show the canned phrase via onPhrase (CR-04; the kind picks the
+// PhraseBox guidance line — 切り替わります vs 反映されます); all
+// refresh the profile list on success and report failures through
+// the caller's error state. The active profile's card shows
+// 「更新を反映」 (applyMut) instead of the switch button: edits saved
+// to the active profile reach the live avatar through the existing
+// profile_apply request, since the active profile cannot be switched
+// to. Pressing it with no changes is a harmless re-apply.
 function useProfileQuickActions(
   profile: Profile,
-  onPhrase: (phrase: string) => void,
+  onPhrase: (phrase: string, kind?: "switch" | "apply") => void,
   setError: (msg: string) => void,
 ) {
   const queryClient = useQueryClient();
   const switchMut = useMutation({
     mutationFn: async () => await api.requestSwitch({ profile_id: profile.id }),
     onSuccess: (r) => {
-      onPhrase(r.phrase);
+      onPhrase(r.phrase, "switch");
       void queryClient.invalidateQueries({ queryKey: ["profiles"] });
     },
     onError: (e) =>
       setError(e instanceof Error ? e.message : "切り替えの準備に失敗しました。"),
+  });
+  const applyMut = useMutation({
+    mutationFn: async () =>
+      await api.requestProfileApply({ profile_id: profile.id }),
+    onSuccess: (r) => {
+      onPhrase(r.phrase, "apply");
+      void queryClient.invalidateQueries({ queryKey: ["profiles"] });
+      // The 反映待ち panel reads the generation-request list; refresh
+      // it too so the new open request (badge, phrase, delete) shows
+      // right away instead of waiting for its poll.
+      void queryClient.invalidateQueries({ queryKey: ["gen-open"] });
+    },
+    onError: (e) =>
+      setError(e instanceof Error ? e.message : "反映の準備に失敗しました。"),
   });
   const favMut = useMutation({
     mutationFn: async () =>
@@ -3884,7 +4438,7 @@ function useProfileQuickActions(
     onError: (e) =>
       setError(e instanceof Error ? e.message : "ピン留めの変更に失敗しました。"),
   });
-  return { switchMut, favMut };
+  return { switchMut, applyMut, favMut };
 }
 
 function ProfileCard({
@@ -3894,10 +4448,10 @@ function ProfileCard({
 }: {
   profile: Profile;
   onOpen: () => void;
-  onPhrase: (phrase: string) => void;
+  onPhrase: (phrase: string, kind?: "switch" | "apply") => void;
 }) {
   const [error, setError] = useState("");
-  const { switchMut, favMut } = useProfileQuickActions(
+  const { switchMut, applyMut, favMut } = useProfileQuickActions(
     profile,
     onPhrase,
     setError,
@@ -3998,12 +4552,17 @@ function ProfileCard({
                   : "切り替える"}
             </button>
           ) : (
-            <span
-              className="flex flex-1 items-center justify-center rounded-lg px-3 py-2 text-sm font-semibold"
-              style={{ background: "var(--surface-alt)", color: "var(--dim)" }}
+            <button
+              type="button"
+              aria-label={`${profile.name}の更新を反映`}
+              className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg px-3 py-2 text-sm font-bold text-white disabled:opacity-60"
+              style={{ background: "var(--teal)" }}
+              disabled={applyMut.isPending}
+              onClick={() => applyMut.mutate()}
             >
-              今のアバターです
-            </span>
+              {applyMut.isPending && <Spinner size={14} />}
+              {applyMut.isPending ? "反映中…" : "更新を反映"}
+            </button>
           )}
           <button
             type="button"
@@ -4064,16 +4623,17 @@ function FocusView({
   onPrev: () => void;
   onNext: () => void;
   onOpen: () => void;
-  onPhrase: (phrase: string) => void;
+  onPhrase: (phrase: string, kind?: "switch" | "apply") => void;
 }) {
   const [error, setError] = useState("");
-  const { switchMut, favMut } = useProfileQuickActions(
+  const { switchMut, applyMut, favMut } = useProfileQuickActions(
     profile,
     onPhrase,
     setError,
   );
 
   const src = primaryThumbSrc(profile);
+  const crops = useContext(ImageCropsContext);
   // CR-10: the focus card is tinted/bordered with the theme color too.
   const color = profile.theme_color || DEFAULT_THEME_COLOR;
   const overviewRaw =
@@ -4123,16 +4683,19 @@ function FocusView({
         >
           <div className="h-1.5 w-full" style={{ background: pColor }} />
           {pSrc ? (
-            <img
-              src={pSrc}
-              alt=""
-              loading="lazy"
-              decoding="async"
-              className="h-28 w-full object-contain"
+            <span
+              className="relative block h-28 w-full overflow-hidden"
               style={{
                 background: `color-mix(in srgb, ${pColor} 12%, var(--surface-alt))`,
               }}
-            />
+            >
+              <CropImage
+                src={pSrc}
+                alt=""
+                crop={crops[p.id] ?? null}
+                mode="contain"
+              />
+            </span>
           ) : (
             <div
               className="font-display flex h-28 w-full items-center justify-center"
@@ -4183,6 +4746,7 @@ function FocusView({
                 alt={`${profile.name}の画像`}
                 blurClass="blur-xl"
                 lazy={false}
+                crop={crops[profile.id] ?? null}
               />
             </div>
           ) : (
@@ -4321,12 +4885,17 @@ function FocusView({
                       : "切り替える"}
                 </button>
               ) : (
-                <span
-                  className="flex flex-1 items-center justify-center rounded-lg px-3 py-2.5 text-sm font-semibold"
-                  style={{ background: "var(--surface-alt)", color: "var(--dim)" }}
+                <button
+                  type="button"
+                  aria-label={`${profile.name}の更新を反映`}
+                  className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg px-3 py-2.5 text-sm font-bold text-white disabled:opacity-60"
+                  style={{ background: "var(--teal)" }}
+                  disabled={applyMut.isPending}
+                  onClick={() => applyMut.mutate()}
                 >
-                  今のアバターです
-                </span>
+                  {applyMut.isPending && <Spinner size={14} />}
+                  {applyMut.isPending ? "反映中…" : "更新を反映"}
+                </button>
               )}
               <button
                 type="button"
@@ -4383,7 +4952,8 @@ function FocusView({
 // CR-27: each tile also carries a compact 切替 button under the name,
 // wired to the same requestSwitch flow as the list/focus cards (the
 // canned phrase surfaces in the shared PhraseBox above the grid).
-// The active profile shows a 使用中 label instead of the button, and
+// The active profile shows a teal ● 更新を反映 button instead (the
+// dot keeps the 使用中 signal the tile has no badge room for), and
 // a profile with an open switch request shows 切替待ち (disabled).
 function GridTile({
   profile,
@@ -4392,11 +4962,12 @@ function GridTile({
 }: {
   profile: Profile;
   onOpen: () => void;
-  onPhrase: (phrase: string) => void;
+  onPhrase: (phrase: string, kind?: "switch" | "apply") => void;
 }) {
   const [error, setError] = useState("");
-  const { switchMut } = useProfileQuickActions(profile, onPhrase, setError);
+  const { switchMut, applyMut } = useProfileQuickActions(profile, onPhrase, setError);
   const src = primaryThumbSrc(profile);
+  const crop = useProfileCrop(profile.id);
   const color = profile.theme_color || DEFAULT_THEME_COLOR;
   const switchPending = profile.pending_switch_count > 0;
   // One status badge per tile, by priority:
@@ -4452,6 +5023,7 @@ function GridTile({
               src={src}
               alt={`${profile.name}の画像`}
               blurClass="blur-lg"
+              crop={crop}
             />
           ) : (
             <span
@@ -4474,12 +5046,17 @@ function GridTile({
       </button>
       <div className="mt-auto px-1 pb-1.5 sm:px-1.5">
         {profile.is_active ? (
-          <span
-            className="flex items-center justify-center rounded-md px-1 py-1 text-[11px] font-bold whitespace-nowrap text-white sm:text-xs"
+          <button
+            type="button"
+            aria-label={`${profile.name}の更新を反映`}
+            className="inline-flex w-full items-center justify-center gap-1 rounded-md px-1 py-1 text-[11px] font-bold whitespace-nowrap text-white disabled:opacity-60 sm:text-xs"
             style={{ background: "var(--teal)" }}
+            disabled={applyMut.isPending}
+            onClick={() => applyMut.mutate()}
           >
-            ● 使用中
-          </span>
+            {applyMut.isPending && <Spinner size={11} />}
+            {applyMut.isPending ? "反映中…" : "● 更新を反映"}
+          </button>
         ) : (
           <button
             type="button"
@@ -4510,7 +5087,7 @@ function GridView({
 }: {
   profiles: Profile[];
   onOpen: (id: string) => void;
-  onPhrase: (phrase: string) => void;
+  onPhrase: (phrase: string, kind?: "switch" | "apply") => void;
 }) {
   return (
     <section aria-label="グリッド" className="ui-fade-in mt-4">
@@ -4771,9 +5348,6 @@ function CharacterRelationsEditor({
 
   return (
     <div className="space-y-3">
-      <p className="text-xs" style={{ color: "var(--dim)" }}>
-        特定の相手に対する関係性・呼び方・接し方を設定します。既定では同席するグループチャットや小説でのみ反映されます。変更は下の保存ボタンで保存されます。
-      </p>
       {profilesQuery.isPending || categoriesQuery.isPending ? (
         <LoadingNote />
       ) : (
@@ -4943,23 +5517,15 @@ function CharacterRelationsEditor({
                 <label className="flex min-h-9 items-start gap-2 text-sm">
                   <input
                     type="checkbox"
-                    aria-label={`他キャラとの関係${i + 1}を常時含む`}
+                    aria-label={`他キャラとの関係${i + 1}を常時`}
                     className="mt-0.5 h-5 w-5 shrink-0"
                     checked={r.always_include}
                     onChange={(e) =>
                       updateRelation(i, { always_include: e.target.checked })
                     }
                   />
-                  <span>
-                    <span className="font-semibold">
-                      常時含む（相手が不在でも設定に含める）
-                    </span>
-                    <span
-                      className="block text-xs"
-                      style={{ color: "var(--dim)" }}
-                    >
-                      主君・家族・相棒など、その場に居なくても常に前提としたい相手向け
-                    </span>
+                  <span className="font-semibold">
+                    常時（相手が不在でも設定に含める）
                   </span>
                 </label>
               </div>
@@ -5486,9 +6052,7 @@ function ProfileCategoryEditor({
         )}
       </div>
       <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
-        子カテゴリを選ぶと親は選べません。変更は保存ボタンで一緒に保存されます。
-        {categories.length > 0 &&
-          "カテゴリの作成・変更は、一覧の「カテゴリ管理」から行えます。"}
+        子カテゴリを選ぶと親は選べません。
       </p>
     </section>
   );
@@ -5506,7 +6070,13 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
   const queryClient = useQueryClient();
   const [sort, setSortState] = useState<ListSort>("last_used");
   const [search, setSearch] = useState("");
-  const [phrase, setPhrase] = useState<string | null>(null);
+  // The just-created request's canned phrase at the top of the
+  // screen; kind picks the PhraseBox guidance （切り替わります for a
+  // switch, 反映されます for the active profile's 更新を反映）.
+  const [phrase, setPhrase] = useState<{
+    text: string;
+    kind: "switch" | "apply";
+  } | null>(null);
   // 今のアバターを取り込む: the Space cannot read the live avatar, so
   // the button shows the canned phrase and the chat side imports it.
   const [showImportPhrase, setShowImportPhrase] = useState(false);
@@ -5731,7 +6301,7 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
     mutationFn: async () =>
       await api.requestSwitch({ profile_id: defaultProfile?.id ?? "" }),
     onSuccess: (r) => {
-      setPhrase(r.phrase);
+      setPhrase({ text: r.phrase, kind: "switch" });
       void queryClient.invalidateQueries({ queryKey: ["profiles"] });
     },
   });
@@ -6044,7 +6614,7 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
           </ul>
         </div>
       )}
-      {phrase && <PhraseBox phrase={phrase} />}
+      {phrase && <PhraseBox phrase={phrase.text} kind={phrase.kind} />}
       {showImportPhrase && (
         <PhraseBox kind="import" phrase={IMPORT_CURRENT_AVATAR_PHRASE} />
       )}
@@ -6104,7 +6674,7 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
           onPrev={() => focusStep(-1)}
           onNext={() => focusStep(1)}
           onOpen={() => navigate({ kind: "detail", id: focusProfile.id })}
-          onPhrase={(ph) => setPhrase(ph)}
+          onPhrase={(ph, kind) => setPhrase({ text: ph, kind: kind ?? "switch" })}
         />
       )}
 
@@ -6112,7 +6682,7 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
         <GridView
           profiles={profiles}
           onOpen={(id) => navigate({ kind: "detail", id })}
-          onPhrase={(ph) => setPhrase(ph)}
+          onPhrase={(ph, kind) => setPhrase({ text: ph, kind: kind ?? "switch" })}
         />
       )}
 
@@ -6124,7 +6694,7 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
           <ProfileCard
             profile={shownActive}
             onOpen={() => navigate({ kind: "detail", id: shownActive.id })}
-            onPhrase={(ph) => setPhrase(ph)}
+            onPhrase={(ph, kind) => setPhrase({ text: ph, kind: kind ?? "switch" })}
           />
         </section>
       )}
@@ -6136,7 +6706,7 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
               key={p.id}
               profile={p}
               onOpen={() => navigate({ kind: "detail", id: p.id })}
-              onPhrase={(ph) => setPhrase(ph)}
+              onPhrase={(ph, kind) => setPhrase({ text: ph, kind: kind ?? "switch" })}
             />
           ))}
         </div>
@@ -6164,7 +6734,7 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
           onRequestDeleted={(r) => {
             // The top phrase box belongs to the request just created;
             // when that request is deleted, its phrase goes with it.
-            if (phrase !== null && phrase === r.phrase) setPhrase(null);
+            if (phrase !== null && phrase.text === r.phrase) setPhrase(null);
           }}
         />
       )}
@@ -6205,11 +6775,18 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
                       deleteFn={async () =>
                         await api.deleteGenerationRequest({ request_id: r.id })
                       }
+                      onDeleted={() => {
+                        // Same as the switch panel: the top phrase box
+                        // belongs to the request just created; when
+                        // that request is deleted, its phrase goes too.
+                        if (phrase !== null && phrase.text === r.phrase)
+                          setPhrase(null);
+                      }}
                     />
                   </span>
                 </div>
                 <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>
-                  「保存して今すぐ反映」の分です。下の文をチャットに貼ると反映されます。
+                  下の文をチャットに貼ると、今のアバターに反映されます。
                 </p>
                 {r.phrase && <PhraseBox phrase={r.phrase} kind="apply" />}
               </li>
@@ -6399,11 +6976,16 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
   const queryClient = useQueryClient();
   const [form, setForm] = useState<FormState>(emptyForm());
   const [showOptional, setShowOptional] = useState(false);
-  const [imageMode, setImageMode] = useState<"upload" | "url" | "elements" | "none">("none");
-  // 画像指定タブ（アップロード／外見の特徴）。タブ切替で imageMode を
-  // 連動させるが、選択ファイル・要素入力の値は保持する。画像URL入力中
-  // はタブが非活性になり、URLを空に戻すとタブ側のモードへ復帰する。
-  const [imageTab, setImageTab] = useState<"upload" | "elements">("upload");
+  // 画像入力に排他はない: アップロード／外見の特徴／画像URLを同時
+  // に用意でき、代表画像は最後に「代表にする」と選んだものになる。
+  // 何も選ばなければ最初に用意された画像（アップロード→URLの順）
+  // が代表になる。生成プレビューは「この画像を代表画像にする」を
+  // 押したときだけ代表の候補になる（generatedAdopted）。採用後に
+  // 別の画像を代表に選んでも、生成画像は画像一覧に残る。
+  const [representativeChoice, setRepresentativeChoice] = useState<
+    "upload" | "url" | "generated" | null
+  >(null);
+  const [generatedAdopted, setGeneratedAdopted] = useState(false);
   const [pendingUpload, setPendingUpload] = useState<{
     dataBase64: string;
     mimeType: "image/png" | "image/jpeg" | "image/webp";
@@ -6434,10 +7016,10 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
   });
   const [categoryIds, setCategoryIds] = useState<string[]>([]);
   // Draft image generation (「画像を生成」 next to the element
-  // specification): runs before the profile exists; the ready
-  // preview is registered as the representative image on save.
-  // Saving / switching without generating saves the profile
-  // imageless — the warnings below say so. The state is server-side,
+  // specification): runs before the profile exists. The ready
+  // preview becomes the representative image only when adopted
+  // (「この画像を代表画像にする」); saving registers an adopted
+  // preview and discards an unadopted one. The state is server-side,
   // so leaving and returning restores generating/ready/failed.
   const draftImageQuery = useQuery({
     queryKey: ["draft-image"],
@@ -6451,6 +7033,70 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
   const elementsFilled = elementsFilledOf(form.elements);
   const draftStale =
     draftReady && !elementsEqual(form.elements, draftImage.elements);
+  const uploadSelected = !!pendingUpload;
+  const imageUrlSpecified = imageUrl.trim().length > 0;
+  const choiceAvailable =
+    representativeChoice === "upload"
+      ? uploadSelected
+      : representativeChoice === "url"
+        ? imageUrlSpecified
+        : representativeChoice === "generated"
+          ? generatedAdopted && draftReady
+          : false;
+  // The representative image on save: the last explicit choice when
+  // it is still prepared, else the first prepared image in
+  // upload -> URL order, else an adopted generation preview left as
+  // the only image. An unadopted generation preview is never the
+  // default.
+  const effectiveRepresentative: "upload" | "url" | "generated" | null =
+    choiceAvailable && representativeChoice
+      ? representativeChoice
+      : uploadSelected
+        ? "upload"
+        : imageUrlSpecified
+          ? "url"
+          : generatedAdopted && draftReady
+            ? "generated"
+            : null;
+  const representativeIsDefault =
+    effectiveRepresentative !== null && !choiceAvailable;
+  const representativeLabel =
+    effectiveRepresentative === "upload"
+      ? "アップロードした画像"
+      : effectiveRepresentative === "url"
+        ? "URLの画像"
+        : effectiveRepresentative === "generated"
+          ? "生成した画像"
+          : null;
+  const chooseRepresentative = (
+    source: "upload" | "url" | "generated",
+  ) => {
+    // 切り抜き範囲 belongs to the previous representative image.
+    if (effectiveRepresentative !== source)
+      setForm((prev) =>
+        prev.imageCrop ? { ...prev, imageCrop: null } : prev,
+      );
+    if (source === "generated") setGeneratedAdopted(true);
+    setRepresentativeChoice(source);
+  };
+  // 切り抜き範囲 belongs to the image it was chosen on: a newly
+  // generated draft preview (or discarding it) resets the crop.
+  // The first ready preview after mount keeps a restored draft's
+  // crop (it was chosen on that same preview).
+  const draftImageUrlRef = useRef<string | null>(null);
+  useEffect(() => {
+    const url = draftImage?.url ?? null;
+    if (
+      draftImageUrlRef.current !== null &&
+      draftImageUrlRef.current !== url &&
+      effectiveRepresentative === "generated"
+    ) {
+      setForm((prev) =>
+        prev.imageCrop ? { ...prev, imageCrop: null } : prev,
+      );
+    }
+    draftImageUrlRef.current = url;
+  }, [draftImage?.url, effectiveRepresentative]);
   const draftGenMut = useMutation({
     mutationFn: async () =>
       await api.startDraftImageGeneration({
@@ -6501,8 +7147,13 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
       const draft = JSON.parse(raw) as {
         v: 1;
         form: FormState;
-        imageMode: "upload" | "url" | "elements" | "none";
-        imageTab: "upload" | "elements";
+        // Legacy fields (pre-排他撤廃 drafts): imageMode carried the
+        // exclusive image source. New drafts also write them (derived)
+        // so an older build can still read the draft.
+        imageMode?: "upload" | "url" | "elements" | "none";
+        imageTab?: "upload" | "elements";
+        representativeChoice?: "upload" | "url" | "generated" | null;
+        generatedAdopted?: boolean;
         imageUrl: string;
         categoryIds: string[];
         syncOverride: boolean | null;
@@ -6517,12 +7168,22 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
         ...restoredForm,
         elements: normalizeElements(restoredForm.elements),
       });
-      setImageTab(draft.imageTab === "elements" ? "elements" : "upload");
-      setImageMode(
-        draft.imageMode === "elements" || draft.imageMode === "url"
-          ? draft.imageMode
-          : "none",
-      );
+      if (
+        draft.representativeChoice === "upload" ||
+        draft.representativeChoice === "url" ||
+        draft.representativeChoice === "generated"
+      ) {
+        setRepresentativeChoice(draft.representativeChoice);
+        setGeneratedAdopted(!!draft.generatedAdopted);
+      } else if (draft.imageMode === "url") {
+        // Legacy exclusive draft: the URL was the representative.
+        setRepresentativeChoice("url");
+      } else if (draft.imageMode === "elements") {
+        // Legacy: saving registered the preview as representative,
+        // so restoring it as adopted keeps that intent.
+        setGeneratedAdopted(true);
+        setRepresentativeChoice("generated");
+      }
       setImageUrl(draft.imageUrl ?? "");
       setCategoryIds(draft.categoryIds ?? []);
       setSyncOverride(draft.syncOverride ?? null);
@@ -6542,8 +7203,13 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
     const draft = {
       v: 1 as const,
       form,
-      imageMode,
-      imageTab,
+      // Derived legacy fields for older builds reading this draft.
+      imageMode:
+        effectiveRepresentative ??
+        (elementsFilled ? ("elements" as const) : ("none" as const)),
+      imageTab: "upload" as const,
+      representativeChoice,
+      generatedAdopted,
       imageUrl,
       categoryIds,
       syncOverride,
@@ -6556,6 +7222,8 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
       form: emptyForm(),
       imageMode: "none" as const,
       imageTab: "upload" as const,
+      representativeChoice: null,
+      generatedAdopted: false,
       imageUrl: "",
       categoryIds: [] as string[],
       syncOverride: null,
@@ -6579,11 +7247,11 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
         .catch(() => undefined);
     }, 700);
     return () => clearTimeout(t);
-  }, [form, imageMode, imageTab, imageUrl, categoryIds, syncOverride, showOptional, preview.group, preview.snapshot]);
+  }, [form, effectiveRepresentative, elementsFilled, representativeChoice, generatedAdopted, imageUrl, categoryIds, syncOverride, showOptional, preview.group, preview.snapshot]);
   const resetCreateForm = () => {
     setForm(emptyForm());
-    setImageMode("none");
-    setImageTab("upload");
+    setRepresentativeChoice(null);
+    setGeneratedAdopted(false);
     setPendingUpload(null);
     setImageUrl("");
     setCategoryIds([]);
@@ -6596,29 +7264,48 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
     if (preview.group) void preview.discard();
     if (draftImage) draftDiscardMut.mutate();
   };
-  // 画像指定の相互排他: 画像URL（参考資料）入力中はアップロードと
-  // 外見の特徴を非活性にし、アップロード選択中・外見の特徴入力中は
-  // 画像URL欄を非活性にする（ProfileFormFields 側で判定）。排他判定は
-  // タブの選択ではなく実際に値があるかで行うため、外見の特徴タブ表示中
-  // でも選択済みファイルがあれば画像URL欄は非活性のままになる。
-  const imageUrlSpecified = imageUrl.trim().length > 0;
-  const uploadSelected = !!pendingUpload;
+  // Representative-choice button/badge for one prepared image
+  // (upload / URL; the generation preview uses the panel's adopt
+  // button for the same choice).
+  const representativeChoiceUi = (
+    source: "upload" | "url",
+    ariaLabel: string,
+  ) =>
+    effectiveRepresentative === source ? (
+      <span
+        className="inline-flex items-center rounded-lg px-3 py-1.5 text-xs font-bold text-white"
+        style={{ background: "var(--teal)" }}
+        role="status"
+      >
+        代表画像になります
+      </span>
+    ) : (
+      <button
+        type="button"
+        aria-label={ariaLabel}
+        className="rounded-lg px-3 py-1.5 text-xs font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98]"
+        style={{ border: "1.5px solid var(--teal)", color: "var(--teal)", background: "var(--surface)" }}
+        onClick={() => chooseRepresentative(source)}
+      >
+        この画像を代表画像にする
+      </button>
+    );
 
-  // CR-10: live theme-color acquisition while creating. When a base
-  // image is chosen (upload preview or a readable URL), its dominant
-  // color becomes the theme color (auto) so the user can confirm it in
-  // the カードの色 section before saving; without an image, the color
-  // is inferred from the appearance elements. A manual pick is never
+  // CR-10: live theme-color acquisition while creating. The
+  // representative image's dominant color becomes the theme color
+  // (auto) so the user can confirm it in the カードの色 section
+  // before saving; without a representative image, the color is
+  // inferred from the appearance elements. A manual pick is never
   // touched by either path.
   const themeSourceRef = useRef(form.themeColorSource);
   themeSourceRef.current = form.themeColorSource;
   useEffect(() => {
     const src =
-      imageMode === "upload"
+      effectiveRepresentative === "upload"
         ? (pendingUpload?.preview ?? null)
-        : imageMode === "url" && imageUrl.trim()
+        : effectiveRepresentative === "url"
           ? imageUrl.trim()
-          : imageMode === "elements" && draftReady
+          : effectiveRepresentative === "generated"
             ? (draftImage?.url ?? null)
             : null;
     if (!src) return;
@@ -6635,9 +7322,9 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
     return () => {
       cancelled = true;
     };
-  }, [pendingUpload?.preview, imageMode, imageUrl, draftReady, draftImage?.url]);
+  }, [pendingUpload?.preview, effectiveRepresentative, imageUrl, draftImage?.url]);
   useEffect(() => {
-    if ((imageMode === "upload" && pendingUpload) || (imageMode === "url" && imageUrl.trim()) || (imageMode === "elements" && draftReady)) return;
+    if (effectiveRepresentative) return;
     if (themeSourceRef.current === "manual") return;
     const derived = deriveThemeColorFromElements(form.elements);
     setForm((prev) => {
@@ -6648,7 +7335,7 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
         return prev;
       return { ...prev, themeColor: next, themeColorSource: nextSource };
     });
-  }, [form.elements, imageMode, pendingUpload, imageUrl, draftReady]);
+  }, [form.elements, effectiveRepresentative]);
 
   // 自動生成プレビュー方式: save only saves (no auto-generation is
   // started, no switch request — switch issuance lives on the list
@@ -6661,7 +7348,7 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
       setNameError("名前は必須です。");
       return;
     }
-    if (imageMode === "url" && imageUrl.trim() && !/^https?:\/\//.test(imageUrl.trim())) {
+    if (imageUrlSpecified && !/^https?:\/\//.test(imageUrl.trim())) {
       setSaveError("画像URLの形式が正しくありません。");
       return;
     }
@@ -6671,39 +7358,44 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
       );
       return;
     }
-    // Saving never generates an image: with element specification
-    // but no ready draft preview, the profile is saved imageless
-    // (the warnings on this screen say so beforehand).
+    // Saving never generates an image, and never adopts an unadopted
+    // preview by itself: every prepared image (upload / URL / adopted
+    // generation) is registered, the effective representative (last
+    // explicit choice, else upload -> URL order) becomes primary,
+    // and an unadopted preview is discarded by createProfile.
     setSaving(true);
     setSaveError("");
     try {
-      const registerDraftImage = imageMode === "elements" && draftReady;
-      const effectiveImageMode =
-        imageMode === "url" && !imageUrl.trim()
-          ? "none"
-          : imageMode === "elements" && !elementsFilled && !registerDraftImage
-            ? "none"
-            : imageMode;
+      const registerDraftImage = generatedAdopted && draftReady;
+      const hasAnyImage =
+        uploadSelected || imageUrlSpecified || registerDraftImage;
       const data = formToData({
         ...form,
-        imageBaseType:
-          effectiveImageMode === "elements" ? "elements" : effectiveImageMode === "none" ? "none" : "image",
-        imageRef:
-          effectiveImageMode === "url" ? imageUrl : form.imageRef,
+        imageBaseType: hasAnyImage
+          ? "image"
+          : elementsFilled
+            ? "elements"
+            : "none",
+        // The URL image is registered by addImageByUrl below, which
+        // syncs image_ref to the primary entry. Putting the URL in
+        // image_ref here as well would make createProfile recover it
+        // as an image entry first, registering the same URL twice.
+        imageRef: form.imageRef,
       });
       // CR-10: final theme acquisition at save time — if the user did
-      // not pick a color manually and a base image exists, extract its
-      // dominant color now (the live effect usually already did; this
-      // covers a just-pasted URL). The same candidate is passed to the
-      // image registration calls below, which re-apply it server-side.
+      // not pick a color manually and a representative image exists,
+      // extract its dominant color now (the live effect usually
+      // already did; this covers a just-pasted URL). The same
+      // candidate is passed to the image registration calls below,
+      // which re-apply it server-side when that image becomes primary.
       let themeCandidate: string | null = null;
       if (form.themeColorSource !== "manual") {
         const srcForColor =
-          effectiveImageMode === "upload"
+          effectiveRepresentative === "upload"
             ? (pendingUpload?.preview ?? "")
-            : effectiveImageMode === "url"
+            : effectiveRepresentative === "url"
               ? imageUrl.trim()
-              : registerDraftImage
+              : effectiveRepresentative === "generated"
                 ? (draftImage?.url ?? "")
                 : "";
         if (srcForColor) {
@@ -6716,31 +7408,48 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
       }
       // Initial preparation hints: server will recompute, but set greeting pending
       data.preparation = {
-        image: effectiveImageMode === "none" || (effectiveImageMode === "elements" && !registerDraftImage) ? "none" : "done",
+        image: hasAnyImage ? "done" : "none",
         link_summary: form.bgLinks.some((l) => l.trim()) ? "pending" : "none",
         greeting: "pending",
         video: form.bgVideoUrls.some((l) => l.trim()) ? "pending" : "none",
         status: "preparing",
       };
+      // An adopted generation registers first (as primary); the
+      // upload / URL registrations after it carry make_primary only
+      // for the effective representative, so the last explicit choice
+      // (or the upload -> URL default) is what ends up primary, and
+      // the other prepared images stay in the list.
       const created = await api.createProfile({ name: form.name.trim(), data, favorite: form.favorite, sync_to_chara_chat: syncChecked, category_ids: categoryIds, register_draft_image: registerDraftImage });
       const id = created.id;
-      if (effectiveImageMode === "upload" && pendingUpload) {
+      if (pendingUpload) {
         await api.uploadImage({
           profile_id: id,
           data_base64: pendingUpload.dataBase64,
           mime_type: pendingUpload.mimeType,
-          make_primary: true,
+          make_primary: effectiveRepresentative === "upload",
           theme_color_candidate: themeCandidate,
         });
       }
-      const urlToRegister = effectiveImageMode === "url" ? imageUrl.trim() : "";
+      const urlToRegister = imageUrl.trim();
       if (urlToRegister.length > 0) {
         await api.addImageByUrl({
           profile_id: id,
           url: urlToRegister,
-          make_primary: true,
+          make_primary: effectiveRepresentative === "url",
           theme_color_candidate: themeCandidate,
         });
+      }
+      // 切り抜き範囲: written through its own app-internal setting
+      // after the representative image exists (never in the profile
+      // JSON). Best-effort — the profile is already created, and
+      // the crop can be set again on the detail screen.
+      if (form.imageCrop && effectiveRepresentative) {
+        try {
+          await api.setImageCrop({ profile_id: id, crop: form.imageCrop });
+          setCropCache(queryClient, id, form.imageCrop);
+        } catch {
+          // See above: creation stands without the crop.
+        }
       }
       // 自動生成プレビュー方式: neither this save nor createProfile
       // queues link_summary / trial_conversation / flavor_examples /
@@ -6821,7 +7530,7 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
         <button type="button" aria-label="一覧に戻る" className="rounded-lg px-3 py-2 text-sm" style={{ border: "1px solid var(--border)" }} onClick={() => navigate({ kind: "list" })}>← 一覧</button>
         <h2 className="font-display text-xl font-bold">新しいアバターを作成</h2>
       </div>
-      <p className="mt-2 text-sm" style={{ color: "var(--dim)" }}>名前だけ必須です。入力内容は自動で下書き保存されます。口調・特徴は「自動生成」でプレビューを作り、保存で採用できます。</p>
+      <p className="mt-2 text-sm" style={{ color: "var(--dim)" }}>名前だけ必須です。</p>
       <div className="mt-2">
         <button type="button" aria-label="入力を消す" className="rounded-lg px-3 py-1.5 text-xs font-bold" style={{ border: "1.5px solid var(--border)", background: "var(--surface-alt)" }} onClick={resetCreateForm}>入力を消す</button>
       </div>
@@ -6833,64 +7542,150 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
           setForm={setForm}
           showOptional={showOptional}
           onToggleOptional={() => setShowOptional(!showOptional)}
-          hasImage={imageMode === "upload" || imageMode === "url"}
           imageUrl={imageUrl}
-          uploadSelected={uploadSelected}
-          imageTab={imageTab}
-          onImageTabChange={(tab) => {
-            setImageTab(tab);
-            setImageMode(tab === "elements" ? "elements" : pendingUpload ? "upload" : "none");
-          }}
-          elementsNote="「画像を生成」で画像を作ってプレビュー表示します。保存すると代表画像になります。保存だけでは作られません。"
-          elementsChanged={imageMode === "elements" && elementsFilled && !draftReady && !draftGenerating}
-          elementsChangedNote="⚠ 画像はまだ作られていません。このまま保存すると画像なしで保存されます。作る場合は下の「画像を生成」を押してください。"
+          imageUrlIsRepresentative={effectiveRepresentative === "url"}
+          imageUrlExtra={
+            imageUrlSpecified ? (
+              <div className="mt-2">
+                {representativeChoiceUi(
+                  "url",
+                  "URLの画像を代表画像にする",
+                )}
+              </div>
+            ) : undefined
+          }
+          representativeNote={
+            representativeLabel
+              ? representativeIsDefault
+                ? effectiveRepresentative === "generated"
+                  ? "生成プレビューが代表になります。"
+                  : `代表画像は${representativeLabel}になります。`
+                : `代表画像: ${representativeLabel}`
+              : "代表画像は、最後に選んだものになります。"
+          }
+          elementsNote="「画像を生成」でプレビュー表示します。"
+          elementsChanged={elementsFilled && !draftReady && !draftGenerating && !effectiveRepresentative}
+          elementsChangedNote="⚠ 画像はまだ作られていません。このまま保存すると画像なしになります。"
           elementsSlot={
+            <>
             <ImageGenerationPanel
               status={draftImage?.status ?? null}
               previewUrl={draftImage?.url ?? null}
               error={draftImage?.error ?? null}
               elementsFilled={elementsFilled}
-              description="この指定で画像を作り、プレビュー表示します。保存すると代表画像になります。"
-              readyNote="生成プレビュー（保存すると代表画像になります）"
+              description="この指定で画像を作り、プレビュー表示します。"
+              readyNote={
+                effectiveRepresentative === "generated"
+                  ? "生成プレビュー（代表画像になります）"
+                  : generatedAdopted
+                    ? "生成プレビュー（採用済み）"
+                    : "生成プレビュー（未採用。保存すると破棄されます）"
+              }
               staleWarning={
                 draftStale
-                  ? "⚠ 外見の特徴が変わっています。プレビューは変更前の指定で作られた画像で、このまま保存すると代表画像になります。作り直す場合は「画像を生成」を押してください。"
+                  ? "⚠ 外見の特徴が変わっています。プレビューは変更前の指定で作られた画像です。"
                   : null
               }
-              generatingNote="生成中です（数十秒かかる場合があります）。完了するとプレビューが表示されます。生成が終わるまで保存できません。"
+              generatingNote="生成中です。終わるまで保存できません。"
               generatePending={draftGenMut.isPending}
-              onGenerate={() => draftGenMut.mutate()}
-              onDiscard={() => draftDiscardMut.mutate()}
+              onGenerate={() => {
+                // A new generation replaces the preview: any earlier
+                // adoption no longer refers to what will appear.
+                setGeneratedAdopted(false);
+                if (representativeChoice === "generated")
+                  setRepresentativeChoice(null);
+                if (effectiveRepresentative === "generated")
+                  setForm((prev) =>
+                    prev.imageCrop ? { ...prev, imageCrop: null } : prev,
+                  );
+                draftGenMut.mutate();
+              }}
+              onAdopt={() => chooseRepresentative("generated")}
+              adopted={effectiveRepresentative === "generated"}
+              onDiscard={() => {
+                setGeneratedAdopted(false);
+                if (representativeChoice === "generated")
+                  setRepresentativeChoice(null);
+                draftDiscardMut.mutate();
+              }}
               discardPending={draftDiscardMut.isPending}
               previewAlt="生成した画像のプレビュー"
+              previewCrop={
+                effectiveRepresentative === "generated"
+                  ? form.imageCrop
+                  : null
+              }
             />
+            {draftReady && draftImage?.url && effectiveRepresentative === "generated" && (
+              <div className="mt-3">
+                <CropEditor
+                  src={draftImage.url}
+                  alt="生成した画像のプレビュー"
+                  crop={form.imageCrop}
+                  previewWhenClosed={false}
+                  onChange={(imageCrop) =>
+                    setForm({ ...form, imageCrop })
+                  }
+                />
+              </div>
+            )}
+            </>
           }
           onImageUrlChange={(v) => {
+            if (v !== imageUrl && effectiveRepresentative === "url") {
+              // URL changed: the crop belonged to the old image.
+              setForm((prev) =>
+                prev.imageCrop ? { ...prev, imageCrop: null } : prev,
+              );
+            }
             setImageUrl(v);
-            if (v.trim()) setImageMode("url");
-            else if (imageMode === "url")
-              setImageMode(imageTab === "elements" ? "elements" : pendingUpload ? "upload" : "none");
           }}
           appearanceSlot={
             <div className="space-y-3">
               <div>
                 <span className="text-sm font-semibold">画像ファイル（PNG/JPG/WebP・10MBまで）</span>
                 <div className="mt-2 flex flex-wrap items-center gap-3">
-                  <label htmlFor="c-upload" aria-disabled={imageUrlSpecified} className={`${uploadButtonClass} ${imageUrlSpecified ? "cursor-not-allowed opacity-50" : ""}`} style={{ background: "var(--accent)", color: "var(--accent-ink)", border: "1.5px solid var(--accent)" }}>
+                  <label htmlFor="c-upload" className={uploadButtonClass} style={{ background: "var(--accent)", color: "var(--accent-ink)", border: "1.5px solid var(--accent)" }}>
                     <UploadIcon />
                     画像ファイルを選ぶ
                   </label>
-                  <input id="c-upload" type="file" accept="image/png,image/jpeg,image/webp" aria-label="画像ファイルをアップロード" className="sr-only" disabled={imageUrlSpecified} onChange={async (e) => { const file = e.target.files?.[0]; e.target.value = ""; if (!file) return; const { dataBase64, mimeType } = await fileToBase64(file); if (mimeType !== "image/png" && mimeType !== "image/jpeg" && mimeType !== "image/webp") { setSaveError("対応形式は PNG / JPG / WebP です。"); return; } setPendingUpload({ dataBase64, mimeType, preview: URL.createObjectURL(file) }); setImageMode("upload"); }} />
-                  <span className="text-sm" style={{ color: "var(--dim)" }}>{uploadSelected ? "選択済みです（保存時に登録）" : imageUrlSpecified ? "画像URLを指定しているため使えません" : "まだ選ばれていません"}</span>
+                  <input id="c-upload" type="file" accept="image/png,image/jpeg,image/webp" aria-label="画像ファイルをアップロード" className="sr-only" onChange={async (e) => { const file = e.target.files?.[0]; e.target.value = ""; if (!file) return; const { dataBase64, mimeType } = await fileToBase64(file); if (mimeType !== "image/png" && mimeType !== "image/jpeg" && mimeType !== "image/webp") { setSaveError("対応形式は PNG / JPG / WebP です。"); return; } setPendingUpload({ dataBase64, mimeType, preview: URL.createObjectURL(file) }); if (effectiveRepresentative === "upload" || !effectiveRepresentative) setForm((prev) => (prev.imageCrop ? { ...prev, imageCrop: null } : prev)); }} />
+                  <span className="text-sm" style={{ color: "var(--dim)" }}>{uploadSelected ? "選択済み" : "未選択"}</span>
                   {uploadSelected && (
-                    <button type="button" aria-label="アップロードする画像の選択を取り消す" className="rounded-lg px-3 py-1.5 text-xs font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98]" style={{ border: "1.5px solid var(--border)", background: "var(--surface-alt)" }} onClick={() => { setPendingUpload(null); setImageMode("none"); }}>選択を取り消す</button>
+                    <>
+                      {representativeChoiceUi(
+                        "upload",
+                        "アップロードした画像を代表画像にする",
+                      )}
+                      <button type="button" aria-label="アップロードする画像の選択を取り消す" className="rounded-lg px-3 py-1.5 text-xs font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98]" style={{ border: "1.5px solid var(--border)", background: "var(--surface-alt)" }} onClick={() => { setPendingUpload(null); if (representativeChoice === "upload") setRepresentativeChoice(null); if (effectiveRepresentative === "upload") setForm((prev) => (prev.imageCrop ? { ...prev, imageCrop: null } : prev)); }}>選択を取り消す</button>
+                    </>
                   )}
                 </div>
-                {uploadSelected && pendingUpload && <img src={pendingUpload.preview} alt="アップロードする画像のプレビュー" className="mt-2 h-32 w-32 rounded-xl object-contain" style={{ background: "var(--surface-alt)" }} />}
+                {uploadSelected && pendingUpload && (
+                  <div className="mt-2">
+                    {effectiveRepresentative === "upload" ? (
+                      <CropEditor
+                        src={pendingUpload.preview}
+                        alt="アップロードする画像のプレビュー"
+                        crop={form.imageCrop}
+                        onChange={(imageCrop) =>
+                          setForm({ ...form, imageCrop })
+                        }
+                      />
+                    ) : (
+                      <div className="relative h-44 w-44 max-w-full overflow-hidden rounded-xl" style={{ background: "var(--surface-alt)", border: "1.5px solid var(--border)" }}>
+                        <CropImage
+                          src={pendingUpload.preview}
+                          alt="アップロードする画像のプレビュー"
+                          crop={null}
+                          mode="contain"
+                          lazy={false}
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
-              {!uploadSelected && !imageUrlSpecified && (
-                <p className="text-sm" style={{ color: "var(--dim)" }}>画像なしでも保存できます。あとから詳細で追加できます。</p>
-              )}
             </div>
           }
           categorySlot={
@@ -6907,7 +7702,7 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
               )}
               {(categoriesQuery.data?.categories ?? []).length > 0 && (
                 <p className="text-xs" style={{ color: "var(--dim)" }}>
-                  子カテゴリを選ぶと親は選べません。カテゴリの作成・変更は、一覧の「カテゴリ管理」から行えます。
+                  子カテゴリを選ぶと親は選べません。
                 </p>
               )}
             </div>
@@ -6954,7 +7749,7 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
                     ]
               }
               failedItems={[]}
-              note="押しても保存されず、アバターもカードも作られません。手で直した項目は上書きされません。名前が未入力の間は押せません。"
+              note="名前が未入力の間は押せません。"
               preview={preview}
               previewStaleInput={
                 !!preview.snapshot &&
@@ -6970,7 +7765,19 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
         {/* Confirmation summary */}
         <section aria-label="確認" className="space-y-2 rounded-xl p-4 text-sm" style={{ background: "var(--surface)", border: "1px solid var(--border)" }}>
           <h3 className="font-display text-base font-bold">確認</h3>
-          <p>名前: {form.name || "（未設定）"} ／ 人物概要: {form.summary || "未設定"} ／ 参考リンク: {form.bgLinks.filter((l) => l.trim()).length}件 ／ 参考動画URL: {form.bgVideoUrls.filter((l) => l.trim()).length}件 ／ 画像: {imageMode === "upload" ? (pendingUpload ? "選択済み（保存時に登録）" : "未選択") : imageMode === "url" ? (imageUrl ? "URL指定済み" : "URL未入力（画像なし）") : imageMode === "elements" ? (draftReady ? "外見の特徴（プレビューあり。保存すると代表画像になります）" : draftGenerating ? "外見の特徴（画像を生成中）" : "外見の特徴（画像は未作成。このまま保存すると画像なし）") : "画像なし"}</p>
+          <p>名前: {form.name || "（未設定）"} ／ 人物概要: {form.summary || "未設定"} ／ 参考リンク: {form.bgLinks.filter((l) => l.trim()).length}件 ／ 参考動画URL: {form.bgVideoUrls.filter((l) => l.trim()).length}件 ／ 画像: {[
+            uploadSelected ? "アップロード選択済み" : null,
+            imageUrlSpecified ? "URL指定済み" : null,
+            draftReady
+              ? generatedAdopted
+                ? "生成プレビュー採用済み"
+                : "生成プレビュー未採用（保存すると破棄）"
+              : draftGenerating
+                ? "画像を生成中"
+                : elementsFilled
+                  ? "外見の特徴のみ（画像は未作成）"
+                  : null,
+          ].filter(Boolean).join("・") || "画像なし"}{representativeLabel ? ` ／ 代表画像: ${representativeLabel}${representativeIsDefault ? "（未選択のため最初に用意された画像）" : ""}` : ""}</p>
           <p className="flex flex-wrap items-center gap-2">
             <span
               aria-hidden="true"
@@ -6983,22 +7790,19 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
           </p>
           {form.userRelationship.trim() && <p>私との関係: {form.userRelationship.trim()}</p>}
           {form.portrayalFocus.trim() && <p>演じる時期・状況: {form.portrayalFocus.trim()}</p>}
-          <p className="text-xs" style={{ color: "var(--dim)" }}>保存だけでは自動生成も画像生成も行われません。自動生成はキャラクター設定欄の下の「自動生成」（プレビュー表示、保存で採用）、画像生成は「見た目」の「画像を生成」から行います。{syncChecked && charaStatus.data?.available ? "キャラチャットへの反映は保存時に行われます。" : ""}</p>
-          <p className="text-xs" style={{ color: "var(--dim)" }}>自動生成していない項目は「未作成」と表示され、全て完了すると「準備完了」になります。</p>
         </section>
 
-        {imageMode === "elements" && elementsFilled && !draftReady && !draftGenerating && (
-          <ElementsChangedNote text="⚠ 画像はまだ作られていません。このまま保存すると画像なしで保存されます。作る場合は「見た目」の「画像を生成」を押してください。" />
+        {elementsFilled && !draftReady && !draftGenerating && !effectiveRepresentative && (
+          <ElementsChangedNote text="⚠ 画像はまだ作られていません。このまま保存すると画像なしになります。" />
         )}
-        {draftStale && imageMode === "elements" && (
-          <ElementsChangedNote text="⚠ 外見の特徴が変わっています。このまま保存すると、変更前の指定で作られたプレビュー画像が代表画像になります。" />
+        {draftStale && (
+          <ElementsChangedNote text="⚠ 外見の特徴が変わっています。プレビューは変更前の指定で作られた画像です。" />
         )}
         {saveError && <p className="text-sm" style={{ color: "var(--accent)" }}>{saveError}</p>}
         <div className="flex flex-wrap gap-2">
           <button type="button" aria-label="保存する" className="inline-flex items-center justify-center gap-2 rounded-lg px-5 py-2.5 text-sm font-bold text-white" style={{ background: "var(--accent)" }} disabled={saving || draftGenerating} onClick={() => void save()}>{saving && <Spinner size={14} />}{saving ? "保存中…" : draftGenerating ? "生成中は保存できません" : "保存する"}</button>
           <button type="button" aria-label="一覧へ戻る" className="rounded-lg px-4 py-2 text-sm font-bold" style={{ border: "1.5px solid var(--border)", background: "var(--surface-alt)" }} onClick={() => navigate({ kind: "list" })}>一覧へ戻る</button>
         </div>
-        <p className="mt-2 text-xs" style={{ color: "var(--dim)" }}>保存後は編集画面へ移動します。切り替えは、一覧のカードから行えます。</p>
       </div>
     </div>
   );
@@ -7063,17 +7867,6 @@ function DetailView({
   // 保存で採用される。
   const preview = useAutoGenerationPreview();
   const [confirmDelete, setConfirmDelete] = useState(false);
-  // CR-04: phrase created by the action just taken (switch or apply).
-  // CR-13: `origin` records which button created the phrase so it can be
-  // shown directly under that button — a phrase from 「保存して今すぐ反映」
-  // renders under the save buttons (origin "save"), not at the top of the
-  // detail screen; a phrase from the 切り替える button keeps its
-  // original top position (origin "switch"), near that button.
-  const [phrase, setPhrase] = useState<{
-    text: string;
-    kind: "switch" | "apply";
-    origin: "save" | "switch";
-  } | null>(null);
   const [urlInput, setUrlInput] = useState("");
   // Unsaved-change tracking: the form snapshot as loaded (baseline) and
   // the category selection (saved together with the profile body).
@@ -7098,9 +7891,6 @@ function DetailView({
     profile?.chara_chat_sync ??
     charaStatus.data?.available ??
     false;
-  // CR-13: anchor for the phrase shown under the save buttons; used to
-  // gently scroll it into view right after it appears.
-  const savePhraseRef = useRef<HTMLDivElement | null>(null);
   // Persisted unsaved-edit draft (see EditDraft above). Loaded once;
   // the form initialization below waits for it so restored edits are
   // in place from the first render of the form.
@@ -7111,6 +7901,13 @@ function DetailView({
   });
   const draftRestoredRef = useRef(false);
   const lastPersistedDraftRef = useRef<string | null | undefined>(undefined);
+  // 切り抜き範囲: saved value from the app-internal display setting
+  // (shared cache with the list displays; not part of the profile).
+  const cropsQuery = useQuery({
+    queryKey: ["image-crops"],
+    queryFn: () => api.getImageCrops({}),
+  });
+  const savedCrop = cropsQuery.data?.crops[id] ?? null;
 
   // updated_at of the profile version the form was loaded from, so
   // an in-app auto-generation write-back landing while this screen
@@ -7120,9 +7917,10 @@ function DetailView({
     if (!profile || form !== null) return;
     // Wait for the persisted draft so restored edits are present
     // from the form's first render (a draft fetch error just means
-    // starting from the saved profile, as before).
-    if (draftQuery.isPending) return;
-    const fresh = formFromProfile(profile);
+    // starting from the saved profile, as before). The saved crop
+    // is waited on for the same reason (baseline must carry it).
+    if (draftQuery.isPending || cropsQuery.isPending) return;
+    const fresh = formFromProfile(profile, savedCrop);
     let loaded = fresh;
     let baseline = fresh;
     let restoredCategoryIds = profile.category_ids;
@@ -7221,7 +8019,15 @@ function DetailView({
       setCategoryIds(restoredCategoryIds);
       setBaselineCategoryIds(profile.category_ids);
     }
-  }, [profile, form, draftQuery.isPending, draftQuery.data]);
+  }, [
+    profile,
+    form,
+    draftQuery.isPending,
+    draftQuery.data,
+    cropsQuery.isPending,
+    cropsQuery.data,
+    savedCrop,
+  ]);
 
   // A server-side write landing while the edit screen is open (in-app
   // image generation start/completion, preview adoption, auto-filled
@@ -7237,7 +8043,7 @@ function DetailView({
     if (formLoadedUpdatedAtRef.current === profile.updated_at) return;
     const baseline = parseBaselineForm(baselineFormJson);
     if (!baseline) return;
-    const fresh = formFromProfile(profile);
+    const fresh = formFromProfile(profile, savedCrop);
     const categoryDirtyNow =
       !sameIdSet(categoryIds, baselineCategoryIds);
     const syncDirtyNow = syncDirtyOf(
@@ -7285,6 +8091,7 @@ function DetailView({
     syncOverride,
     memoryChoice,
     charaStatus.data,
+    savedCrop,
   ]);
 
   // Draft persistence: while anything is unsaved (form fields other
@@ -7382,25 +8189,6 @@ function DetailView({
     id,
   ]);
 
-  // CR-13: after a save-created phrase appears under the save buttons,
-  // nudge the view so the phrase (and its copy button) is visible without
-  // the user hunting for it. `block: "nearest"` keeps this minimal when
-  // it is already on screen. Runs again when the form remounts after the
-  // post-save refetch (form is briefly null), when the ref re-attaches.
-  useEffect(() => {
-    if (!phrase || phrase.origin !== "save") return;
-    const t = setTimeout(() => {
-      const el = savePhraseRef.current;
-      if (!el) return;
-      const reduce =
-        typeof window !== "undefined" &&
-        typeof window.matchMedia === "function" &&
-        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-      el.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "nearest" });
-    }, 80);
-    return () => clearTimeout(t);
-  }, [phrase, form]);
-
   const genList = useQuery({
     queryKey: ["gen-requests", id],
     queryFn: () =>
@@ -7440,18 +8228,34 @@ function DetailView({
     void queryClient.invalidateQueries({ queryKey: ["history", id] });
     void queryClient.invalidateQueries({ queryKey: ["pending-switches"] });
     void queryClient.invalidateQueries({ queryKey: ["gen-open"] });
+    void queryClient.invalidateQueries({ queryKey: ["image-crops"] });
+  };
+
+  // The representative image was just replaced (upload / URL add /
+  // generated adoption / primary change / primary removal): the
+  // server reset the crop setting, so the form and its baseline
+  // drop the crop too — an unsaved crop edit for the old image
+  // must not be re-applied to the new one by the next save.
+  const resetFormCrop = () => {
+    setCropCache(queryClient, id, null);
+    setForm((prev) => (prev ? { ...prev, imageCrop: null } : prev));
+    setBaselineFormJson((prev) => {
+      if (!prev) return prev;
+      const baseline = parseBaselineForm(prev);
+      if (!baseline) return prev;
+      return JSON.stringify({ ...baseline, imageCrop: null });
+    });
   };
 
   // The save itself. Saving alone never starts auto-generation;
   // if an auto-generation preview exists, saving adopts its
   // completed items into the saved profile （自動生成プレビュー方式).
-  const performSave = async (applyNow: boolean) => {
+  // Reflection into the live avatar happens only by switching from
+  // a list card — there is no immediate-apply save on this screen.
+  const performSave = async () => {
       const previewFailedKinds = preview.active
         .filter((r) => r.status === "failed")
         .map((r) => r.kind);
-      const previewHasCompleted = preview.active.some(
-        (r) => r.status === "completed",
-      );
       // Adopt the preview into a just-saved profile. A failure keeps
       // the preview group so saving again retries the adoption.
       const adoptPreview = async (targetId: string) => {
@@ -7504,6 +8308,21 @@ function DetailView({
           // form (saved together with the body).
           category_ids: categoryIds,
         });
+        // 切り抜き範囲: the copy shows the same representative
+        // image, so it starts with the form's crop (app-internal
+        // display setting, written separately from the profile).
+        if (form.imageCrop) {
+          try {
+            await api.setImageCrop({
+              profile_id: created.id,
+              crop: form.imageCrop,
+            });
+            setCropCache(queryClient, created.id, form.imageCrop);
+          } catch {
+            // Best-effort: the copy itself is saved; the crop can
+            // be set again on the copy's edit screen.
+          }
+        }
         // 自動生成プレビュー方式: a preview made on this screen is
         // adopted into the copy this save created.
         const adoptedDup = await adoptPreview(created.id);
@@ -7528,8 +8347,6 @@ function DetailView({
         return {
           duplicatedTo: created.id,
           charaSyncQueued,
-          applyKind: null as "profile_apply" | "switch" | null,
-          applyPhrase: null as string | null,
           previewAppliedKinds: adoptedDup.appliedKinds,
           previewRemaining: adoptedDup.remaining,
           previewFailedKinds,
@@ -7593,10 +8410,6 @@ function DetailView({
         if (profile.image_base.elements[key] && !f.elements[key])
           allowClear.push(`elements:${key}`);
       }
-      // With a completed preview to adopt, the immediate-apply
-      // request must be built from the adopted content, so apply_now
-      // is deferred to a second save of the fresh profile below.
-      const deferApplyNow = applyNow && previewHasCompleted;
       const updated = await api.updateProfile({
         id,
         name: form.name.trim(),
@@ -7604,7 +8417,7 @@ function DetailView({
         favorite: form.favorite,
         change_label: bigChange ? "名前・設定の変更" : "編集",
         allow_clear: allowClear,
-        apply_now: deferApplyNow ? false : applyNow,
+        apply_now: false,
         sync_to_chara_chat: syncChecked,
         // F-3: the revision this form loaded — a stale form cannot
         // roll back a memory a generation write-back repaired since.
@@ -7626,33 +8439,33 @@ function DetailView({
           );
         }
       }
+      // 切り抜き範囲 saves together with the form, but through its
+      // own app-internal setting (setImageCrop) — never inside the
+      // profile JSON. Only a change against the loaded baseline is
+      // written, so an ordinary save never resurrects a crop the
+      // server reset for a replaced image.
+      {
+        const baselineCrop =
+          parseBaselineForm(baselineFormJson ?? "")?.imageCrop ?? null;
+        if (!cropsEqual(form.imageCrop, baselineCrop)) {
+          try {
+            await api.setImageCrop({
+              profile_id: id,
+              crop: form.imageCrop,
+            });
+            setCropCache(queryClient, id, form.imageCrop);
+          } catch (e) {
+            throw new Error(
+              `保存はできましたが、切り抜き範囲の保存に失敗しました。もう一度保存してください。${e instanceof Error ? `（${e.message}）` : ""}`,
+            );
+          }
+        }
+      }
       // 自動生成プレビュー方式: adopt the completed preview items
       // into the just-saved profile.
       const adopted = await adoptPreview(id);
-      let applyKind = updated.apply_kind;
-      let applyPhrase = updated.apply_phrase;
       let charaSyncQueued = !!updated.chara_chat_sync_request_id;
-      if (deferApplyNow) {
-        // Re-save the fresh (adopted) profile with apply_now so the
-        // immediate-apply payload carries the adopted tone/flavor;
-        // the chara-chat sync rides along with that save too.
-        const fresh = (await api.getProfile({ id })).profile;
-        const reapplied = await api.updateProfile({
-          id,
-          name: fresh.name,
-          data: formToData(formFromProfile(fresh), fresh),
-          favorite: fresh.favorite,
-          change_label: "自動生成プレビューの採用",
-          allow_clear: [],
-          apply_now: true,
-          sync_to_chara_chat: syncChecked,
-          avatar_memory_revision: fresh.avatar_memory_revision,
-        });
-        applyKind = reapplied.apply_kind;
-        applyPhrase = reapplied.apply_phrase;
-        charaSyncQueued =
-          charaSyncQueued || !!reapplied.chara_chat_sync_request_id;
-      } else if (adopted.appliedKinds.length > 0 && syncChecked) {
+      if (adopted.appliedKinds.length > 0 && syncChecked) {
         // The sync queued by the save may carry pre-adoption content;
         // queue it again so the reflection includes the adopted
         // preview. A failure leaves the earlier queue standing.
@@ -7671,8 +8484,6 @@ function DetailView({
         duplicatedTo: null as string | null,
         // CR-24: a chara_chat_sync request was queued/refreshed by this save.
         charaSyncQueued,
-        applyKind,
-        applyPhrase,
         previewAppliedKinds: adopted.appliedKinds,
         previewRemaining: adopted.remaining,
         previewFailedKinds,
@@ -7696,23 +8507,9 @@ function DetailView({
         navigate({ kind: "detail", id: r.duplicatedTo });
         return;
       }
-      // CR-04: show the new request's canned phrase right away.
-      // CR-13: it renders directly under the save buttons (origin "save").
-      if (r.applyPhrase) {
-        setPhrase({
-          text: r.applyPhrase,
-          kind: r.applyKind === "profile_apply" ? "apply" : "switch",
-          origin: "save",
-        });
-      }
-      const baseMsg =
-        r.applyKind === "profile_apply"
-          ? "保存しました。下の文をチャットに貼ると、今のアバターに反映されます。"
-          : r.applyKind === "switch"
-            ? "保存しました。下の文をチャットに貼ると切り替わります。"
-            : profile?.is_active
-              ? "保存しました（次に切り替えたときに反映されます）。今すぐ反映したい場合は「保存して今すぐ反映」を押してください。"
-              : "保存しました（次に切り替えたときに反映されます）。";
+      const baseMsg = profile?.is_active
+        ? "保存しました。今のアバターに反映するには、一覧のカードの「更新を反映」を押してください。"
+        : "保存しました（次に切り替えたときに反映されます）。切り替えは、一覧のカードから行えます。";
       const previewPending = r.previewRemaining.some(
         (x) => x.status === "pending" || x.status === "processing",
       );
@@ -7791,12 +8588,12 @@ function DetailView({
 
   // 「画像を生成」: in-app generation. The edited elements travel
   // with the start call and are saved server-side (elements only —
-  // other unsaved form edits stay unsaved). With no representative
-  // image the result auto-adopts as primary on completion; with one
-  // it comes back as a preview and the representative changes only
-  // when the user adopts it. No canned phrase: generation runs
-  // inside the app, and this button is its only trigger — saving or
-  // switching never generates an image.
+  // other unsaved form edits stay unsaved). The result always comes
+  // back as a preview, representative image or not; the
+  // representative changes only when the user adopts it
+  // (「この画像を代表画像にする」). No canned phrase: generation
+  // runs inside the app, and this button is its only trigger —
+  // saving or switching never generates an image.
   const imageGenMut = useMutation({
     mutationFn: async () => {
       if (!profile) throw new Error("アバターの内容を読み込めていません。");
@@ -7850,8 +8647,13 @@ function DetailView({
     onSuccess: () => {
       setSaveError("");
       setSaveMsg(
-        "代表画像にしました。反映するには、一覧のカードからの切り替えか「保存して今すぐ反映」を行ってください。",
+        profile?.is_active
+          ? "代表画像にしました。今のアバターに反映するには、一覧のカードの「更新を反映」を押してください。"
+          : "代表画像にしました。反映するには、一覧のカードから切り替えてください。",
       );
+      // Adopted generated image replaces the representative: the
+      // old crop resets.
+      resetFormCrop();
       invalidateAll();
     },
     onError: (e) =>
@@ -7922,6 +8724,7 @@ function DetailView({
     },
     onSuccess: () => {
       setSaveMsg("画像なしで利用する設定にしました。");
+      resetFormCrop();
       invalidateAll();
     },
     onError: (e) =>
@@ -7934,8 +8737,12 @@ function DetailView({
       const { dataBase64, mimeType } = await fileToBase64(file);
       if (mimeType !== "image/png" && mimeType !== "image/jpeg" && mimeType !== "image/webp")
         throw new Error("対応形式は PNG / JPG / WebP です。");
-      // CR-10: extract the new image's dominant color; the server makes
-      // it the theme color unless the user set one manually.
+      // CR-10: extract the new image's dominant color; the server
+      // applies it only if this image becomes the representative
+      // (the first one, when none exists yet) and the user did not
+      // set the theme color manually. Adding alone never replaces
+      // an existing representative — that is the 「代表画像にする」
+      // button under each image.
       const objUrl = URL.createObjectURL(file);
       const candidate = await extractDominantColor(objUrl);
       URL.revokeObjectURL(objUrl);
@@ -7943,11 +8750,20 @@ function DetailView({
         profile_id: id,
         data_base64: dataBase64,
         mime_type: mimeType,
-        make_primary: true,
+        make_primary: false,
         theme_color_candidate: candidate,
       });
     },
     onSuccess: () => {
+      if (profile && !hasRepresentativeImage(profile)) {
+        // First representative image: any stale crop resets.
+        resetFormCrop();
+        setSaveMsg("画像を追加し、代表画像にしました。");
+      } else {
+        setSaveMsg(
+          "画像を追加しました。代表画像にする場合は、画像の下の「代表画像にする」を押してください。",
+        );
+      }
       invalidateAll();
     },
     onError: (e) =>
@@ -7964,12 +8780,20 @@ function DetailView({
       return await api.addImageByUrl({
         profile_id: id,
         url: urlInput.trim(),
-        make_primary: true,
+        make_primary: false,
         theme_color_candidate: candidate,
       });
     },
     onSuccess: () => {
       setUrlInput("");
+      if (profile && !hasRepresentativeImage(profile)) {
+        resetFormCrop();
+        setSaveMsg("画像を追加し、代表画像にしました。");
+      } else {
+        setSaveMsg(
+          "画像を追加しました。代表画像にする場合は、画像の下の「代表画像にする」を押してください。",
+        );
+      }
       invalidateAll();
     },
     onError: (e) =>
@@ -7990,7 +8814,9 @@ function DetailView({
         theme_color_candidate: candidate,
       });
     },
-    onSuccess: () => {
+    onSuccess: (_data, imageId) => {
+      if (profile && primaryEntryOf(profile)?.id !== imageId)
+        resetFormCrop();
       invalidateAll();
     },
   });
@@ -8004,7 +8830,9 @@ function DetailView({
     // image_ref into form and baseline (the user never edits it),
     // so keeping the form no longer re-submits a deleted image's
     // reference — and unsaved edits survive image operations.
-    onSuccess: () => {
+    onSuccess: (_data, imageId) => {
+      if (profile && primaryEntryOf(profile)?.id === imageId)
+        resetFormCrop();
       invalidateAll();
     },
   });
@@ -8057,20 +8885,23 @@ function DetailView({
   );
   const inputCls = "w-full rounded-lg px-3 py-2 text-sm";
   const inputStyle = { background: "var(--surface)", border: "1px solid var(--border)" };
-  // 編集画面の排他: アップロード追加は常に許可し、外見の特徴とURL追加だけを
-  // 競合させない。外見の特徴に値がある間（保存済みの値を含む）はURL追加を
-  // 非活性にする。既存画像の表示・代表切替・削除は排他の対象にしない。
-  // 両方に値がある状態では、URL欄だけは消せるよう活性に残し、追加ボタン
-  // は止めたままにする（外見の特徴側も同様に消せる状態を保つ）。
+  // 画像入力に排他はない: アップロード追加・URL追加・外見の特徴は
+  // 同時に使える。追加しただけでは既存の代表は変わらず、代表は
+  // 最後に「代表画像にする」と選んだものになる（代表がまだない
+  // 場合は最初に追加した画像が代表になる）。
   const currentElements = form?.elements ?? profile.image_base.elements;
   const elementsFilled = elementsFilledOf(currentElements);
-  // Auto-adoption test, mirroring the server: no representative
-  // image means a generation completes straight into primary (and
-  // the thumbnail); with one, it lands as a preview to adopt.
   const profileHasRepresentativeImage = hasRepresentativeImage(profile);
-  const urlAddInputDisabled = elementsFilled && !urlInput.trim();
-  const urlAddButtonDisabled =
-    elementsFilled || !urlInput.trim() || addUrlMut.isPending;
+  // Source for the crop editor: the representative image's
+  // thumbnail first (an owned blob with the same proportions, so
+  // a URL-specified image whose original is hotlink-protected or
+  // slow still shows for range selection), else the original.
+  // Null when the profile has no representative image (the
+  // default image is display-only and takes no crop).
+  const representativeSrc = profileHasRepresentativeImage
+    ? (primaryThumbSrc(profile) ?? primaryImageSrc(profile))
+    : null;
+  const urlAddButtonDisabled = !urlInput.trim() || addUrlMut.isPending;
   const categoryDirty =
     !sameIdSet(categoryIds, baselineCategoryIds);
   // Element-specification edits alone do not count as unsaved changes:
@@ -8122,7 +8953,7 @@ function DetailView({
     : elementsChanged
       ? profileHasRepresentativeImage
         ? ELEMENTS_CHANGED_NOTE
-        : ELEMENTS_CHANGED_NOTE_AUTO_ADOPT
+        : ELEMENTS_CHANGED_NOTE_NO_IMAGE
       : savedElementsMismatch
         ? ELEMENTS_IMAGE_MISMATCH_NOTE
         : savedElementsNoImage
@@ -8268,14 +9099,6 @@ function DetailView({
                   deleteFn={async () =>
                     await api.deleteSwitchRequest({ request_id: r.id })
                   }
-                  onDeleted={() => {
-                    if (
-                      phrase &&
-                      phrase.kind === "switch" &&
-                      phrase.text === r.phrase
-                    )
-                      setPhrase(null);
-                  }}
                 />
               </div>
             </div>
@@ -8291,14 +9114,6 @@ function DetailView({
                       deleteFn={async () =>
                         await api.deleteGenerationRequest({ request_id: r.id })
                       }
-                      onDeleted={() => {
-                        if (
-                          phrase &&
-                          phrase.kind === "apply" &&
-                          phrase.text === r.phrase
-                        )
-                          setPhrase(null);
-                      }}
                     />
                   </div>
                 </div>
@@ -8561,13 +9376,6 @@ function DetailView({
         {fmtDate(profile.last_used_at)}
       </p>
 
-      {/* CR-13: only a switch-button phrase stays here (near its button).
-          A save-created phrase renders under the save buttons instead —
-          see the edit form below. The pending banner above remains the
-          re-copy path for every open request. */}
-      {phrase && phrase.origin === "switch" && (
-        <PhraseBox phrase={phrase.text} kind={phrase.kind} />
-      )}
       {saveMsg && (
         <p className="mt-2 rounded-lg p-3 text-sm" style={{ background: "var(--surface-alt)" }}>
           {saveMsg}
@@ -8641,7 +9449,7 @@ function DetailView({
       <section aria-label="アバター画像" className="mt-6">
         <h3 className="font-display text-lg font-bold">アバター画像</h3>
         <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
-          画像の追加・削除・代表画像の変更はすぐに保存されます。外見の特徴から画像を作る場合は、下の「見た目」にある「画像を生成」を使ってください（保存だけでは画像は変わりません）。
+          画像の追加・削除・代表画像の変更はすぐに保存されます。アップロード・URL追加・外見の特徴は併用できます。追加しただけでは代表画像は変わりません（代表画像がまだない場合は、最初に追加した画像が代表になります）。代表画像は最後に「代表画像にする」と選んだものになります。外見の特徴から画像を作る場合は、下の「見た目」にある「画像を生成」を使ってください（保存だけでは画像は変わりません）。
         </p>
         {profile.images.length === 0 && profile.is_default ? (
           <div className="mt-2">
@@ -8649,7 +9457,7 @@ function DetailView({
               src={jollyImage}
               alt={`${profile.name}の画像（デフォルトの画像）`}
               className="h-40 w-40 rounded-xl object-contain"
-              style={{ background: "var(--surface-alt)", border: "1.5px solid var(--border)" }}
+              style={{ background: "var(--surface-alt)", border: "1.5px solid var(--border)", objectPosition: "50% 0%" }}
             />
             <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>
               画像が未設定のため、デフォルトの画像を表示しています。
@@ -8687,11 +9495,26 @@ function DetailView({
                   }}
                 >
                   {src ? (
-                    <img
-                      src={src}
-                      alt={`${profile.name}の画像`}
-                      className="h-28 w-full rounded-lg object-cover"
-                    />
+                    <div
+                      className="relative h-28 w-full overflow-hidden rounded-lg"
+                      style={{ background: "var(--surface-alt)" }}
+                    >
+                      <CropImage
+                        src={src}
+                        alt={`${profile.name}の画像`}
+                        crop={
+                          primaryEntryOf(profile)?.id === img.id
+                            ? // Unsaved crop edits show here right
+                              // away, so closing the adjustment
+                              // panel still shows the result.
+                              form
+                              ? form.imageCrop
+                              : savedCrop
+                            : null
+                        }
+                        mode="cover"
+                      />
+                    </div>
                   ) : (
                     <div
                       className="flex h-28 w-full items-center justify-center rounded-lg text-xs"
@@ -8730,6 +9553,20 @@ function DetailView({
                 </figure>
               );
             })}
+          </div>
+        )}
+        {form && representativeSrc && (
+          <div className="mt-3">
+            <CropEditor
+              src={representativeSrc}
+              alt={`${profile.name}の代表画像`}
+              crop={form.imageCrop}
+              onChange={(imageCrop) => setForm({ ...form, imageCrop })}
+              previewWhenClosed={false}
+            />
+            <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
+              切り抜き範囲の変更は、下の「保存する」で反映されます。代表画像を差し替えると切り抜き範囲はリセットされます。
+            </p>
           </div>
         )}
         <div className="mt-3 grid gap-3 sm:grid-cols-2">
@@ -8771,11 +9608,10 @@ function DetailView({
                 id="d-imgurl"
                 {...FIELDS.addImageByUrl.url}
                 aria-label="URLで画像を追加"
-                className={`${inputCls} ${urlAddInputDisabled ? "opacity-50" : ""}`}
+                className={inputCls}
                 style={inputStyle}
                 value={urlInput}
                 placeholder="https://…"
-                disabled={urlAddInputDisabled}
                 onChange={(e) => setUrlInput(e.target.value)}
               />
               <button
@@ -8790,7 +9626,7 @@ function DetailView({
               </button>
             </div>
             <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
-              外見の特徴を入力している間は使えません。どちらか一方だけ使えます。
+              外見の特徴と併用できます。追加しただけでは代表画像は変わりません。
             </p>
           </div>
         </div>
@@ -8820,14 +9656,9 @@ function DetailView({
               setForm={setForm}
               showOptional={showOptionalDetail}
               onToggleOptional={() => setShowOptionalDetail(!showOptionalDetail)}
-              hasImage={profile.image_base.type === "image" || profile.images.length > 0}
-              editImageUrlInput={urlInput}
+              isEditAppearance
               backgroundRegenNote
-              elementsNote={
-                profileHasRepresentativeImage
-                  ? "下の「画像を生成」で新しい画像を作れます。プレビューを採用するまで代表画像は変わりません。"
-                  : "下の「画像を生成」で新しい画像を作れます。代表画像がないため、完了すると自動で代表画像になります。"
-              }
+              elementsNote="下の「画像を生成」で新しい画像を作れます。「この画像を代表画像にする」で採用するまで代表画像は変わりません。"
               elementsChanged={!!elementsWarning}
               elementsChangedNote={elementsWarning ?? undefined}
               elementsSlot={
@@ -8836,26 +9667,14 @@ function DetailView({
                   previewUrl={profile.image_preview?.url ?? null}
                   error={profile.image_preview?.error ?? null}
                   elementsFilled={elementsFilled}
-                  description={
-                    profileHasRepresentativeImage
-                      ? "この指定で画像を作ります（編集中の指定は一緒に保存され、他の変更は未保存のままです）。プレビューを採用するまで代表画像は変わりません。"
-                      : "この指定で画像を作ります（編集中の指定は一緒に保存され、他の変更は未保存のままです）。代表画像がないため、完了すると自動で代表画像になります。"
-                  }
-                  readyNote={
-                    profileHasRepresentativeImage
-                      ? "生成プレビュー（まだ代表画像ではありません）"
-                      : "生成プレビュー（「この画像を代表画像にする」で代表画像になります）"
-                  }
+                  description="この指定で画像を作ります（編集中の指定は一緒に保存され、他の変更は未保存のままです）。「この画像を代表画像にする」で採用するまで代表画像は変わりません。"
+                  readyNote="生成プレビュー（まだ代表画像ではありません）"
                   staleWarning={
                     previewStale
                       ? "⚠ 外見の特徴が変わっています。プレビューは変更前の指定で作られた画像で、採用すると代表画像になります。作り直す場合は「画像を生成」を押してください。"
                       : null
                   }
-                  generatingNote={
-                    profileHasRepresentativeImage
-                      ? "生成中です（数十秒かかる場合があります）。完了するとプレビューが表示されます。"
-                      : "生成中です（数十秒かかる場合があります）。完了すると自動で代表画像になります。"
-                  }
+                  generatingNote="生成中です（数十秒かかる場合があります）。完了するとプレビューが表示されます。「この画像を代表画像にする」を押すまで代表画像は変わりません。"
                   generatePending={imageGenMut.isPending}
                   onGenerate={() => imageGenMut.mutate()}
                   onAdopt={() => adoptPreviewMut.mutate()}
@@ -8873,7 +9692,7 @@ function DetailView({
                   disabled={!form || saveMut.isPending || !form.name.trim()}
                   notGeneratedLabels={autoGenNotGeneratedLabels}
                   failedItems={autoGenFailedItems}
-                  note="押しても保存されず、今のアバターは変わりません。未保存の入力は消えません。手で直した項目は原則上書きされません（人物設定を変えた場合の挨拶の例・動画メモは、プレビューを採用すると置き換わります）。"
+                  note=""
                   preview={preview}
                   previewStaleInput={
                     !!preview.snapshot &&
@@ -8936,38 +9755,32 @@ function DetailView({
               onChange={(v) => setSyncOverride(v)}
               lastSyncedAt={profile.chara_chat_synced_at}
             />
+            <div className="mt-3">
+              <button
+                type="button"
+                aria-label="マニュアルで更新内容を反映"
+                className="rounded-lg px-3 py-2 text-sm font-semibold"
+                style={{ border: "1px solid var(--border)" }}
+                disabled={genMut.isPending || !charaStatus.data?.available}
+                title={charaStatus.data?.available ? undefined : "キャラチャットが見つからないため使えません"}
+                onClick={() =>
+                  genMut.mutate({
+                    kind: "chara_chat_sync",
+                    payload: JSON.stringify({}),
+                  })
+                }
+              >
+                マニュアルで更新内容を反映
+              </button>
+              <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
+                保存済みの内容をキャラチャットへ反映します。編集中の変更は含まれません。
+              </p>
+            </div>
           </div>
 
                 </>
               }
             />
-          </div>
-
-          <div className="mt-4 space-y-3">
-            <div>
-              <h4 className="text-sm font-bold">保存済みの内容を反映</h4>
-              <p className="mt-0.5 text-xs" style={{ color: "var(--dim)" }}>
-                編集中の変更は含まれません。
-              </p>
-              <div className="mt-2 flex flex-wrap gap-2">
-            <button
-              type="button"
-              aria-label="キャラチャットへ反映する"
-              className="rounded-lg px-3 py-2 text-sm font-semibold"
-              style={{ border: "1px solid var(--border)" }}
-              disabled={genMut.isPending || !charaStatus.data?.available}
-              title={charaStatus.data?.available ? undefined : "キャラチャットが見つからないため使えません"}
-              onClick={() =>
-                genMut.mutate({
-                  kind: "chara_chat_sync",
-                  payload: JSON.stringify({}),
-                })
-              }
-            >
-              キャラチャットへ反映する
-            </button>
-              </div>
-            </div>
           </div>
 
           {isDirty && (
@@ -8983,28 +9796,15 @@ function DetailView({
           <div className="mt-4 flex flex-wrap items-center gap-2">
             <button
               type="button"
-              aria-label="保存する（次に切り替えたときに反映）"
-              className="inline-flex items-center justify-center gap-2 rounded-lg px-5 py-2.5 text-sm font-bold"
-              style={{ border: "2px solid var(--accent)", color: "var(--accent)" }}
+              aria-label="保存する"
+              className="inline-flex items-center justify-center gap-2 rounded-lg px-5 py-2.5 text-sm font-bold text-white"
+              style={{ background: "var(--accent)" }}
               disabled={saveMut.isPending || preview.starting || !form.name.trim()}
-              onClick={() => saveMut.mutate(false)}
+              onClick={() => saveMut.mutate()}
             >
               {saveMut.isPending && <Spinner size={14} />}
-              {saveMut.isPending ? "保存中…" : "保存する（次に切り替えたときに反映）"}
+              {saveMut.isPending ? "保存中…" : "保存する"}
             </button>
-            {profile.is_active && (
-              <button
-                type="button"
-                aria-label="保存して今すぐ反映"
-                className="inline-flex items-center justify-center gap-2 rounded-lg px-5 py-2.5 text-sm font-bold text-white"
-                style={{ background: "var(--accent)" }}
-                disabled={saveMut.isPending || preview.starting || !form.name.trim()}
-                onClick={() => saveMut.mutate(true)}
-              >
-                {saveMut.isPending && <Spinner size={14} />}
-                {saveMut.isPending ? "保存中…" : "保存して今すぐ反映"}
-              </button>
-            )}
             <button
               type="button"
               aria-label="一覧へ戻る"
@@ -9018,54 +9818,23 @@ function DetailView({
               一覧へ戻る
             </button>
           </div>
-          <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>
-            保存だけでは自動生成も画像生成も行われません。自動生成はキャラクター設定欄の下の「自動生成」、画像生成は「見た目」の「画像を生成」から行います。
-            {profile.is_active
-              ? "「保存して今すぐ反映」では、表示される文をチャットに貼ってください。"
-              : "切り替えは、一覧のカードから行えます。"}
-          </p>
           {!form.name.trim() && (
             <p className="mt-1 text-xs" style={{ color: "var(--accent)" }}>
               名前は必須です。
             </p>
           )}
-          {/* CR-13: the phrase created by 「保存して今すぐ反映」 appears
-              right here, directly under the button that was pressed, so
-              copying it finishes in place. */}
-          {phrase && phrase.origin === "save" && (
-            <div
-              ref={savePhraseRef}
-              data-phrase-placement="under-save-button"
-              className="mt-3"
-            >
-              <PhraseBox phrase={phrase.text} kind={phrase.kind} />
-            </div>
-          )}
         </section>
       )}
 
-      {/* CR-13 fallback: right after a save the form is briefly null
-          (until the refetched profile repopulates it); keep the
-          save-created phrase visible in the same spot meanwhile. */}
-      {!form && phrase && phrase.origin === "save" && (
-        <div
-          ref={savePhraseRef}
-          data-phrase-placement="under-save-button"
-          className="mt-3"
-        >
-          <PhraseBox phrase={phrase.text} kind={phrase.kind} />
-        </div>
-      )}
-
       {/* Trial conversation */}
-      <section aria-label="挨拶の例の試し作成" className="mt-8">
-        <h3 className="font-display text-lg font-bold">挨拶の例の試し作成</h3>
+      <section aria-label="挨拶文を生成" className="mt-8">
+        <h3 className="font-display text-lg font-bold">挨拶文を生成</h3>
         <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>
-          保存済みの設定で短い挨拶の例を作ります。完了すると挨拶の例・口調・反応・振る舞いの特徴に反映される場合があります。過去の出来事・思い出には残りません。
+          短い挨拶の例を作ります。完了すると挨拶の例・口調・反応・振る舞いの特徴に反映される場合があります。
         </p>
         <button
           type="button"
-          aria-label="試しに挨拶の例を作る"
+          aria-label="挨拶文を生成する"
           className="mt-2 rounded-lg px-4 py-2 text-sm font-semibold text-white"
           style={{ background: "var(--accent)" }}
           disabled={genMut.isPending}
@@ -9099,7 +9868,7 @@ function DetailView({
             })
           }
         >
-          試しに挨拶の例を作る
+          挨拶文を生成する
         </button>
         <ul className="mt-3 space-y-2">
           {trialResults.map((r) => (
@@ -9165,16 +9934,6 @@ function DetailView({
                       deleteFn={async () =>
                         await api.deleteGenerationRequest({ request_id: r.id })
                       }
-                      onDeleted={() => {
-                        if (
-                          r.kind === "profile_apply" &&
-                          phrase &&
-                          phrase.kind === "apply" &&
-                          r.phrase &&
-                          phrase.text === r.phrase
-                        )
-                          setPhrase(null);
-                      }}
                     />
                   </span>
                 )}
@@ -9186,10 +9945,7 @@ function DetailView({
 
       {/* Export */}
       <section aria-label="書き出し" className="mt-8">
-        <h3 className="font-display text-lg font-bold">ファイルに書き出す</h3>
-        <p className="mt-1 text-sm" style={{ color: "var(--dim)" }}>
-          JSONファイルとして書き出します。あなたに関する情報（過去の出来事・思い出・私の呼び方）を含めるか選べます。
-        </p>
+        <h3 className="font-display text-lg font-bold">jsonファイルに書き出す</h3>
         <div className="mt-2 flex flex-wrap gap-2">
           <button
             type="button"
@@ -9442,6 +10198,7 @@ export function App() {
   return (
     <div className="min-h-screen" style={{ background: "var(--bg)", color: "var(--text)" }}>
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
+      <ImageCropsProvider>
       <main className="mx-auto w-full max-w-3xl px-4 pt-4 pb-10">
         {!viewRestored ? (
           <LoadingNote className="mt-16 justify-center" />
@@ -9461,6 +10218,7 @@ export function App() {
           </div>
         )}
       </main>
+      </ImageCropsProvider>
     </div>
   );
 }
