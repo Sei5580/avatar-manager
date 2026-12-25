@@ -398,6 +398,68 @@ function normalizeElements(raw: unknown): Elements {
   return out;
 }
 
+// L-10: drafts persisted before the 口癖 integration carry a separate
+// speechCatchphrase field. Fold its items into the 話し方 text's
+// 特徴的な言い回し line (exact-match dedupe, canonical half-width
+// colon — the same rules the server applies) so a restored draft
+// shows them instead of silently dropping the field.
+function foldCatchphraseIntoStyleText(
+  style: string,
+  catchphrase: string,
+): string {
+  const bodyLines: string[] = [];
+  const items: string[] = [];
+  const addItems = (value: string) => {
+    for (const item of value.split(/[／\r\n]+/)) {
+      const trimmed = item.trim();
+      if (trimmed && !items.includes(trimmed)) items.push(trimmed);
+    }
+  };
+  for (const line of style.split("\n")) {
+    const m = /^\s*特徴的な言い回し\s*[:：]\s*(.*)$/.exec(line);
+    if (m) addItems(m[1] ?? "");
+    else bodyLines.push(line);
+  }
+  addItems(catchphrase);
+  const body = bodyLines.join("\n").trimEnd();
+  const room = 6100 - body.length - (body ? 1 : 0) - "特徴的な言い回し: ".length;
+  let joined = "";
+  for (const item of items) {
+    const next = joined ? `${joined}／${item}` : item;
+    if (next.length > Math.min(1000, Math.max(room, 0))) break;
+    joined = next;
+  }
+  const line = joined ? `特徴的な言い回し: ${joined}` : "";
+  return body && line ? `${body}\n${line}` : body || line;
+}
+
+function legacyDraftCatchphrase(form: unknown): string {
+  const v = (form as Record<string, unknown> | null)?.speechCatchphrase;
+  return typeof v === "string" ? v : "";
+}
+
+function normalizeDraftForm<T extends object>(
+  form: T,
+  markStyleManual: boolean,
+): T {
+  const raw = { ...(form as Record<string, unknown>) };
+  const legacy = legacyDraftCatchphrase(raw);
+  delete raw.speechCatchphrase;
+  if (!legacy.trim()) return raw as T;
+  raw.speechStyle = foldCatchphraseIntoStyleText(
+    typeof raw.speechStyle === "string" ? raw.speechStyle : "",
+    legacy,
+  );
+  if (markStyleManual) {
+    const sources =
+      raw.speechSources && typeof raw.speechSources === "object"
+        ? (raw.speechSources as Record<string, unknown>)
+        : {};
+    raw.speechSources = { ...sources, style: "manual", catchphrase: null };
+  }
+  return raw as T;
+}
+
 function emptyForm(): FormState {
   return {
     name: "",
@@ -1788,6 +1850,14 @@ function AutoGenPreviewResult({
         examplesByTrait.push({ label: targetLabels.get(key) ?? key, lines });
     }
   }
+  let payloadObj: Record<string, unknown> = {};
+  try {
+    const v = JSON.parse(request.payload) as unknown;
+    if (v && typeof v === "object" && !Array.isArray(v))
+      payloadObj = v as Record<string, unknown>;
+  } catch {
+    // No markers to read.
+  }
   const greeting =
     str(parsed.greeting) ||
     str(parsed.text) ||
@@ -1825,7 +1895,14 @@ function AutoGenPreviewResult({
       )}
       {greeting && (
         <div>
-          <p className="font-semibold">挨拶の例</p>
+          <p className="font-semibold">
+            挨拶の例
+            {payloadObj.preview_replaces_manual_greeting === true && (
+              <span className="ml-1 text-xs font-semibold" style={{ color: "var(--accent)" }}>
+                （保存して採用すると、手で書いた挨拶の例がこの案に置き換わります）
+              </span>
+            )}
+          </p>
           <p className="whitespace-pre-wrap break-words">{greeting}</p>
         </div>
       )}
@@ -1848,6 +1925,11 @@ function AutoGenPreviewResult({
         <p className="break-words">
           <span style={{ color: "var(--dim)" }}>特徴的な言い回しの候補:</span>{" "}
           {catchphrases.join("／")}
+          {manualSpeechKeys.has("style") && (
+            <span className="ml-1 text-xs font-semibold" style={{ color: "var(--gold)" }}>
+              （話し方を手で入力したため反映されません）
+            </span>
+          )}
         </p>
       )}
       {traitList.length > 0 && (
@@ -1896,7 +1978,14 @@ function AutoGenPreviewResult({
       )}
       {str(parsed.video_notes) && (
         <div>
-          <p className="font-semibold">動画メモ</p>
+          <p className="font-semibold">
+            動画メモ
+            {payloadObj.preview_replaces_manual_video_notes === true && (
+              <span className="ml-1 text-xs font-semibold" style={{ color: "var(--accent)" }}>
+                （保存して採用すると、手で書いた動画メモがこの案に置き換わります）
+              </span>
+            )}
+          </p>
           <p className="whitespace-pre-wrap break-words">{str(parsed.video_notes)}</p>
         </div>
       )}
@@ -1958,6 +2047,47 @@ function AutoGenerationPanel({
   manualFlavorLabels: Set<string>;
 }) {
   const previewFailed = preview.active.filter((r) => r.status === "failed");
+  // 人物設定を変えた作り直しのプレビューは、採用（保存）で手書きの
+  // 挨拶の例・動画メモも置き換える。置き換わる前に知らせる
+  // (payload marker set by startAutoGenerationPreview).
+  const replacesManual = preview.active.filter((r) => {
+    if (r.adopted || r.status === "failed") return false;
+    try {
+      const payload = JSON.parse(r.payload) as Record<string, unknown>;
+      return (
+        payload.preview_replaces_manual_greeting === true ||
+        payload.preview_replaces_manual_video_notes === true
+      );
+    } catch {
+      return false;
+    }
+  });
+  const replacesManualLabels = [
+    ...(replacesManual.some((r) => {
+      try {
+        return (
+          (JSON.parse(r.payload) as Record<string, unknown>)
+            .preview_replaces_manual_greeting === true
+        );
+      } catch {
+        return false;
+      }
+    })
+      ? ["挨拶の例"]
+      : []),
+    ...(replacesManual.some((r) => {
+      try {
+        return (
+          (JSON.parse(r.payload) as Record<string, unknown>)
+            .preview_replaces_manual_video_notes === true
+        );
+      } catch {
+        return false;
+      }
+    })
+      ? ["動画メモ"]
+      : []),
+  ];
   const previewRunning = preview.running;
   const hasPreview = preview.requests.length > 0;
   return (
@@ -2075,6 +2205,21 @@ function AutoGenerationPanel({
           <p className="mt-1 text-sm font-bold">
             採用するには保存が必要です。破棄すると、保存しても反映されません。
           </p>
+          {replacesManualLabels.length > 0 && (
+            <p
+              className="mt-2 rounded-lg px-3 py-2 text-sm font-bold"
+              style={{
+                background:
+                  "color-mix(in srgb, var(--accent) 10%, var(--surface))",
+                border: "1.5px solid var(--accent)",
+              }}
+              role="alert"
+            >
+              ⚠ 人物設定を変更したため、保存して採用すると手で書いた
+              {replacesManualLabels.join("・")}
+              も新しい案に置き換わります。残したい場合はプレビューを破棄してください。
+            </p>
+          )}
           {previewStaleInput && (
             <p
               className="mt-2 rounded-lg px-3 py-2 text-sm font-semibold"
@@ -3355,7 +3500,7 @@ function ProfileFormFields({
               <label htmlFor="f-speech" className="text-sm font-semibold">話し方（任意）</label>
               <SpeechSourceBadge source={form.speechSources.style ?? (form.speechStyle.trim() ? "manual" : null)} hasValue={!!form.speechStyle.trim()} />
             </div>
-            <textarea id="f-speech" className={inputCls} style={inputStyle} rows={3} value={form.speechStyle} placeholder="口調全体の説明。空欄なら未設定" onChange={(e) => set({ speechStyle: e.target.value, speechSources: { ...form.speechSources, style: e.target.value.trim() ? "manual" : null } })} />
+            <textarea id="f-speech" className={inputCls} style={inputStyle} rows={3} maxLength={6100} value={form.speechStyle} placeholder="口調全体の説明。空欄なら未設定" onChange={(e) => set({ speechStyle: e.target.value, speechSources: { ...form.speechSources, style: e.target.value.trim() ? "manual" : null } })} />
           </div>
           <div>
             <label htmlFor="f-freenote" className="text-sm font-semibold">追加の指示</label>
@@ -3818,12 +3963,12 @@ function ProfileCard({
   );
 }
 
-// CR-09: フォーカス表示 — one profile fills the screen: a large avatar
+// CR-09: フォーカス — one profile fills the screen: a large avatar
 // image, the name and main status badges, and a framed overview of the
 // character background (link summary first, else an excerpt of the
 // handwritten background text, else the profile summary; key points such
 // as 私との関係 / 呼び方 are listed inside the same frame). Prev/next arrow
-// buttons move through the same ordered list as 一覧表示 and wrap around
+// buttons move through the same ordered list as リスト and wrap around
 // at both ends. The main actions （切り替え / 詳細・編集 / ピン留め） work
 // exactly like on the list cards.
 // CR-09 follow-up 2: the image is NEVER cropped — the whole image fits
@@ -3950,7 +4095,7 @@ function FocusView({
   };
 
   return (
-    <section aria-label="1件表示" className="mt-4">
+    <section aria-label="フォーカス" className="mt-4">
       {/* overflow-x-clip: the slide-in animation translates the card
           56px sideways; without clipping that widens the page and it
           scrolls horizontally at phone width. */}
@@ -4053,7 +4198,7 @@ function FocusView({
                   style={{ borderTop: "1px solid var(--border)" }}
                 >
                   <dt className="font-semibold" style={{ color: "var(--dim)" }}>
-                    短い説明
+                    人物概要
                   </dt>
                   <dd className="break-words whitespace-pre-wrap">
                     {overview || "未設定"}
@@ -4169,7 +4314,7 @@ function FocusView({
   );
 }
 
-// CR-26: グリッド表示 — profiles in a 5-column grid (横5×縦n). Each
+// CR-26: グリッド — profiles in a 5-column grid (横5×縦n). Each
 // tile shows the thumbnail and the name, so many profiles can be
 // scanned at a glance. Tapping the thumbnail/name area opens that
 // profile's detail/edit screen, same as the list and focus cards.
@@ -4309,7 +4454,7 @@ function GridView({
   onPhrase: (phrase: string) => void;
 }) {
   return (
-    <section aria-label="タイル表示" className="mt-4">
+    <section aria-label="グリッド" className="mt-4">
       <div className="grid grid-cols-3 gap-2 sm:grid-cols-5 sm:gap-3">
         {profiles.map((p) => (
           <GridTile
@@ -4766,7 +4911,7 @@ function CharacterRelationsEditor({
           <button
             type="button"
             aria-label="他キャラとの関係の相手を追加"
-            disabled={relations.length >= 50}
+            disabled={relations.length >= 200}
             className="rounded-lg px-3 py-2 text-sm font-bold shadow-sm transition hover:opacity-90 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
             style={{
               border: "1.5px solid var(--border)",
@@ -5315,6 +5460,7 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
   // the button shows the canned phrase and the chat side imports it.
   const [showImportPhrase, setShowImportPhrase] = useState(false);
   const [importError, setImportError] = useState("");
+  const [importWarnings, setImportWarnings] = useState<string[]>([]);
   // First-run guide (shown once, right after the default 「Muse」
   // profile is seeded in a fresh environment): local hide for instant
   // feedback; the server records the dismissal so it never reappears.
@@ -5446,12 +5592,15 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
 
   const importMut = useMutation({
     mutationFn: async (json: string) => await api.importProfile({ json }),
-    onSuccess: () => {
+    onSuccess: (r) => {
       setImportError("");
+      setImportWarnings(r.warnings ?? []);
       void queryClient.invalidateQueries({ queryKey: ["profiles"] });
     },
-    onError: (e) =>
-      setImportError(e instanceof Error ? e.message : "読み込みに失敗しました。"),
+    onError: (e) => {
+      setImportWarnings([]);
+      setImportError(e instanceof Error ? e.message : "読み込みに失敗しました。");
+    },
   });
 
   const profiles = useMemo(() => {
@@ -5659,9 +5808,9 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
           >
             {(
               [
-                ["list", "一覧表示"],
-                ["focus", "1件表示"],
-                ["grid", "タイル表示"],
+                ["list", "リスト"],
+                ["focus", "フォーカス"],
+                ["grid", "グリッド"],
               ] as const
             ).map(([m, label]) => (
               <button
@@ -5824,6 +5973,25 @@ function ListView({ navigate }: { navigate: (v: View) => void }) {
         <p className="mt-2 text-sm" style={{ color: "var(--accent)" }}>
           {importError}
         </p>
+      )}
+      {importWarnings.length > 0 && (
+        <div
+          className="mt-2 rounded-lg px-3 py-2 text-sm"
+          style={{
+            background: "color-mix(in srgb, var(--gold) 14%, var(--surface))",
+            border: "1.5px solid var(--gold)",
+          }}
+          role="status"
+        >
+          <p className="font-bold">
+            読み込みは完了しましたが、形式が合わない項目を調整しました。
+          </p>
+          <ul className="mt-1 list-disc space-y-0.5 pl-5">
+            {importWarnings.map((w, i) => (
+              <li key={i}>{w}</li>
+            ))}
+          </ul>
+        </div>
       )}
       {phrase && <PhraseBox phrase={phrase} />}
       {showImportPhrase && (
@@ -6288,10 +6456,11 @@ function CreateView({ navigate }: { navigate: (v: View) => void }) {
         previewSnapshot?: string | null;
       };
       if (draft?.v !== 1 || !draft.form) return;
+      const restoredForm = normalizeDraftForm(draft.form, true);
       setForm({
         ...emptyForm(),
-        ...draft.form,
-        elements: normalizeElements(draft.form.elements),
+        ...restoredForm,
+        elements: normalizeElements(restoredForm.elements),
       });
       setImageTab(draft.imageTab === "elements" ? "elements" : "upload");
       setImageMode(
@@ -6914,12 +7083,25 @@ function DetailView({
           // carry the alias key; normalize both sides so the value
           // shows under 性別 (stored as 性別の印象) and comparisons
           // stay apples-to-apples.
-          draft.form = {
-            ...draft.form,
-            elements: normalizeElements(draft.form.elements),
-          };
-          draftBaseline.elements = normalizeElements(
-            draftBaseline.elements,
+          const draftLegacyCatchphrase = legacyDraftCatchphrase(draft.form);
+          const baselineLegacyCatchphrase =
+            legacyDraftCatchphrase(draftBaseline);
+          draft.form = normalizeDraftForm(
+            {
+              ...draft.form,
+              elements: normalizeElements(draft.form.elements),
+            },
+            false,
+          );
+          Object.assign(
+            draftBaseline,
+            normalizeDraftForm(
+              {
+                ...draftBaseline,
+                elements: normalizeElements(draftBaseline.elements),
+              },
+              false,
+            ),
           );
           // Apply only the fields the user actually changed onto the
           // fresh profile: server-side updates that landed meanwhile
@@ -6934,6 +7116,17 @@ function DetailView({
             ) {
               (loaded as Record<string, unknown>)[key] = draft.form[key];
             }
+          }
+          if (
+            draftLegacyCatchphrase !== baselineLegacyCatchphrase &&
+            loaded.speechStyle.trim()
+          ) {
+            // The user edited the old 口癖 field in the draft: the
+            // folded 話し方 is their hand-written text.
+            loaded = {
+              ...loaded,
+              speechSources: { ...loaded.speechSources, style: "manual" },
+            };
           }
           baseline = { ...fresh };
           // If generation already saved the edited elements, the
@@ -8106,6 +8299,10 @@ function DetailView({
                   greetingRegenMut.mutate(
                     JSON.stringify({
                       name: profile.name,
+                      // Top-level: the server reads this flag to let an
+                      // explicit re-creation replace even a hand-written
+                      // greeting (ordinary generation never does).
+                      explicit_greeting_regeneration: true,
                       speech_style: profile.speech.style,
                       tuning: profile.speech.tuning,
                       call_user_as: profile.call_user_as,
@@ -8113,7 +8310,6 @@ function DetailView({
                         first_person: profile.speech.structured.first_person,
                         second_person: profile.speech.structured.second_person,
                         call_user_as: profile.call_user_as,
-                        explicit_greeting_regeneration: true,
                         memo: profile.speech.structured.memo,
                       },
                       speech_sources: profile.speech.sources,
@@ -8609,7 +8805,7 @@ function DetailView({
                   disabled={!form || saveMut.isPending || !form.name.trim()}
                   notGeneratedLabels={autoGenNotGeneratedLabels}
                   failedItems={autoGenFailedItems}
-                  note="押しても保存されず、今のアバターは変わりません。未保存の入力は消えません。手で直した項目は上書きされません。"
+                  note="押しても保存されず、今のアバターは変わりません。未保存の入力は消えません。手で直した項目は原則上書きされません（人物設定を変えた場合の挨拶の例・動画メモは、プレビューを採用すると置き換わります）。"
                   preview={preview}
                   previewStaleInput={
                     !!preview.snapshot &&
@@ -8811,11 +9007,12 @@ function DetailView({
                 speech_style: profile.speech.style,
                 tuning: profile.speech.tuning,
                 call_user_as: profile.call_user_as,
+                // No explicit_greeting_regeneration here: a trial
+                // creation must not replace a hand-written greeting.
                 speech_structured: {
                   first_person: profile.speech.structured.first_person,
                   second_person: profile.speech.structured.second_person,
                   call_user_as: profile.call_user_as,
-                  explicit_greeting_regeneration: true,
                   memo: profile.speech.structured.memo,
                 },
                 speech_sources: profile.speech.sources,
